@@ -19,7 +19,7 @@ class ParallelArtifactReportTests(unittest.TestCase):
                 pipeline.PageRenderPlan(page, page_size=(612, 792)) for page, _ in pages
             ], {})
             result = pipeline.run_qa_for_job(
-                pages, {}, {"job_dir": job_dir, "plans_dir": plans_dir}, (612, 792),
+                pages, {"job_dir": job_dir, "plans_dir": plans_dir}, (612, 792),
                 pipeline.DocumentOptions(), render_result=render,
             )
             expected = [str(plans_dir / f"page-{page:03d}.render-plan.json") for page in (1, 2)]
@@ -117,24 +117,26 @@ class ParallelArtifactReportTests(unittest.TestCase):
         report_dir = root / "visual_qa"
         report_dir.mkdir(exist_ok=True)
         errors = sum(issue["severity"] == "error" for issue in issues)
+        payload = {
+            "checked_pages": [2, 1],
+            "highest_severity": "error" if errors else "warning",
+            "issues": issues,
+        }
         report = pipeline.qa_visual.VisualQaReport(
             report_dir / "visual_qa_report.json", report_dir / "visual_qa_report.md",
-            len(issues), errors, len(issues) - errors,
+            len(issues), errors, len(issues) - errors, payload=payload,
         )
-        report.json_path.write_text(json.dumps({
-            "checked_pages": [2, 1], "highest_severity": "error" if errors else "warning", "issues": issues,
-        }))
         job = {"job_dir": root, "plans_dir": root / "plans", "pages_dir": pages_dir}
-        options = pipeline.DocumentOptions(strict_qa=strict, strict_body_flow=strict)
+        options = pipeline.DocumentOptions(strict_qa=strict)
         with patch.object(pipeline.qa_visual, "generate_visual_qa_report", return_value=report) as generate:
             result = pipeline.run_qa_for_job(
-                [(1, [block])], {}, job, (612, 792), options, output,
+                [(1, [block])], job, (612, 792), options, output,
                 render_result=pipeline.DocumentRenderResult([plan], {}),
             )
         generate.assert_called_once_with(
             [str(job["plans_dir"] / "page-001.render-plan.json")], plans=[plan], output_dir=report_dir,
             translated_pdf_path=output, source_png_paths={1: image}, source_blocks_by_page={1: [block]},
-            page_size=(612, 792), strict_body_flow=strict,
+            page_size=(612, 792),
         )
         self.assertEqual(result["visual_report_json"], str(report.json_path))
         self.assertEqual(result["visual_report_md"], str(report.markdown_path))

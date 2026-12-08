@@ -489,7 +489,7 @@ class OwnershipBuilderTests(unittest.TestCase):
             visual_regions=[],
             duplicate_ids=set(),
         )
-        owner_by_id = ownership.component_by_source_id(components)
+        owner_by_id = {source_id: items[0] for source_id, items in ownership.components_by_source_id(components).items()}
 
         self.assertEqual(owner_by_id["p011b0001"].component_kind, ownership.COMPONENT_KIND_TRANSLATED_TEXT)
         self.assertEqual(owner_by_id["p011b0002"].component_kind, ownership.COMPONENT_KIND_TRANSLATED_TEXT)
@@ -518,7 +518,7 @@ class OwnershipBuilderTests(unittest.TestCase):
         self.assertEqual(len(visual_components), 1)
         self.assertEqual(set(visual_components[0].source_ids), {"p015b0009", "p015b0010"})
         self.assertEqual(
-            ownership.component_by_source_id(components)["p015b0097"].component_kind,
+            ownership.components_by_source_id(components)["p015b0097"][0].component_kind,
             ownership.COMPONENT_KIND_TRANSLATED_TEXT,
         )
 
@@ -534,7 +534,7 @@ class OwnershipBuilderTests(unittest.TestCase):
             visual_regions=[],
             duplicate_ids=set(),
         )
-        owner_by_id = ownership.component_by_source_id(components)
+        owner_by_id = {source_id: items[0] for source_id, items in ownership.components_by_source_id(components).items()}
 
         self.assertEqual(owner_by_id["p012b0002"].component_kind, ownership.COMPONENT_KIND_REFERENCE)
         self.assertEqual(owner_by_id["p012b0001"].component_kind, ownership.COMPONENT_KIND_TRANSLATED_TEXT)
@@ -550,7 +550,7 @@ class OwnershipBuilderTests(unittest.TestCase):
             duplicate_ids=set(),
         )
 
-        owner = ownership.component_by_source_id(components)["p004b0008"]
+        owner = ownership.components_by_source_id(components)["p004b0008"][0]
         self.assertEqual(owner.component_kind, ownership.COMPONENT_KIND_UNKNOWN)
 
 
@@ -578,7 +578,7 @@ class OwnershipTranslationFilterTests(unittest.TestCase):
         )
 
         with patch.object(ownership, "build_page_components", return_value=components):
-            batches = pipeline.build_translation_batches(list(zip([20], [blocks])), 7000, batch_scope="document")
+            batches = pipeline.build_translation_batches(list(zip([20], [blocks])), 7000)
 
         self.assertEqual(
             [batch.items for batch in batches],
@@ -727,22 +727,6 @@ class RenderLayerOwnershipValidationTests(unittest.TestCase):
 
         self.assertFalse(result.ok)
         self.assertEqual(result.issues[0].issue_code, "visual_clip_overcaptures_translated_component")
-
-    def test_render_layer_exclusivity_allows_explicit_mixed_visual_body_split(self):
-        plan = type("Plan", (), {})()
-        plan.page_num = 17
-        plan.items = [
-            type("Item", (), {"kind": "original_image_clip", "source_ids": ["p017b0002"], "bbox": (135, 71, 495, 164), "component_id": "p017c0001", "component_kind": "visual"})(),
-            type("Item", (), {"kind": "translated_text", "source_ids": ["p017b0002"], "bbox": (135, 168, 495, 239), "component_id": "p017c0002", "component_kind": "translated_text"})(),
-        ]
-        components = [
-            ownership.PageComponent("p017c0001", "visual", ["p017b0002"], (135, 71, 495, 164), (135, 71, 495, 164), "conservative", ["mixed_visual_body_split", "visual_region"]),
-            ownership.PageComponent("p017c0002", "translated_text", ["p017b0002"], (135, 168, 495, 239), None, "inferred", ["body", "mixed_visual_body_split"], parent_component_id="p017c0001"),
-        ]
-
-        result = ownership.validate_render_layer_exclusivity(plan, components)
-
-        self.assertTrue(result.ok, [issue.issue_code for issue in result.issues])
 
     def test_render_layer_exclusivity_allows_mixed_split_text_layout_expansion(self):
         plan = type("Plan", (), {})()

@@ -208,7 +208,7 @@ class DocumentExecutionTests(unittest.TestCase):
             self.assertEqual(len(backups), 1)
             self.assertEqual(json.loads(backups[0].read_text()), [[]])
 
-    def test_batch_scope_preserves_empty_page_numbers_and_character_boundaries(self):
+    def test_batching_preserves_empty_page_numbers_and_character_boundaries(self):
         text = "This complete body paragraph explains the experimental results in detail."
 
         def block(block_id, page, y):
@@ -217,15 +217,11 @@ class DocumentExecutionTests(unittest.TestCase):
 
         selected = [(1, [block("a", 1, 100)]), (3, []),
                     (5, [block("b", 5, 100), block("c", 5, 200)])]
-        for scope, expected in (
-            ("document", [("batch-01", ["a", "b"]), ("batch-02", ["c"])]),
-            ("page", [("page-001-chunk-01", ["a"]), ("page-005-chunk-01", ["b", "c"])]),
-        ):
-            with self.subTest(scope=scope):
-                batches = pipeline.build_translation_batches(selected, len(text) * 2, batch_scope=scope)
-                self.assertEqual([(batch.prefix, [item["id"] for item in batch.items]) for batch in batches], expected)
-                oversized = pipeline.build_translation_batches(selected, len(text) - 1, batch_scope=scope)
-                self.assertEqual([[item["id"] for item in batch.items] for batch in oversized], [["a"], ["b"], ["c"]])
+        expected = [("page-001-chunk-01", ["a"]), ("page-005-chunk-01", ["b", "c"])]
+        batches = pipeline.build_translation_batches(selected, len(text) * 2)
+        self.assertEqual([(batch.prefix, [item["id"] for item in batch.items]) for batch in batches], expected)
+        oversized = pipeline.build_translation_batches(selected, len(text) - 1)
+        self.assertEqual([[item["id"] for item in batch.items] for batch in oversized], [["a"], ["b"], ["c"]])
 
     def test_empty_page_selection_fails_before_translation(self):
         with tempfile.TemporaryDirectory() as tmp:

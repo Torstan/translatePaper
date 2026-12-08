@@ -622,6 +622,36 @@ class RegionExtractionModuleTests(unittest.TestCase):
         self.assertTrue({f"p016b{idx:04d}" for idx in range(2, 13)} <= visual_ids)
         self.assertNotIn("p016b0001", visual_ids)
 
+    def test_build_ocr_preserve_groups_preserves_formula_lines(self):
+        ocr_lines = [
+            {
+                "idx": 0,
+                "text": "x_i = sum(a_i * b_i) + c_i",
+                "x0_px": 100,
+                "y0_px": 200,
+                "x1_px": 320,
+                "y1_px": 230,
+                "width_px": 220,
+                "center_x_px": 210,
+            }
+        ]
+        groups, preserved = regions.build_ocr_preserve_groups(ocr_lines, 1000, 1400)
+        self.assertEqual(len(groups), 1)
+        self.assertIn(0, preserved)
+
+    def test_build_visual_regions_does_not_absorb_standalone_equation_label(self):
+        blocks = [
+            block("p001b0001", 1, "x_i = y_i + z_i", x0=100, y0=100, x1=260, y1=120),
+            block("p001b0002", 1, "(1)", x0=275, y0=102, x1=295, y1=118),
+        ]
+        visual_ids = {
+            source_id
+            for region in regions.build_visual_regions(blocks)
+            for source_id in region["source_ids"]
+        }
+        self.assertIn("p001b0001", visual_ids)
+        self.assertNotIn("p001b0002", visual_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

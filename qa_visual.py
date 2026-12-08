@@ -1,5 +1,4 @@
 import json
-import sys
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,16 +11,16 @@ from geometry import (
     bbox_area, bbox_contains, bbox_overlap_area, bbox_overlap_height, bbox_overlap_width,
     bbox_union, block_bbox, clamped_expanded_bbox, page_to_pixel_crop_box, subtract_bbox,
 )
-from layout import BODY_FLOW_VISIBLE_GAP_WARN_PT, document_style_hierarchy_errors, text_item_style_issues
+from layout import (
+    BODY_FLOW_VISIBLE_GAP_WARN_PT, boxes_share_column, cluster_vertical_lanes,
+    document_style_hierarchy_errors, load_fitz, text_item_style_issues,
+)
 from regions import dark_pixel_bbox
 from render_plan import (
     TEXT_RENDER_KINDS, PageRenderPlan, ledger_classifications, load_render_plan_artifact,
-    overlapping_protected_items, text_boxes_significantly_overlap,
+    plan_bounds_violations, plan_protected_overlap_violations, plan_text_overlap_violations,
 )
 
-
-TOOL_ROOT = Path(__file__).resolve().parent
-VENDOR_ROOT = TOOL_ROOT / "vendor"
 
 SEVERITY_ORDER = {
     "info": 0,
@@ -61,9 +60,7 @@ class VisualQaIssue:
 OWNERSHIP_ISSUE_CATEGORY_BY_CODE = {
     "duplicate_owner": "duplicate_ownership",
     "source_rendered_as_image_and_text": "duplicate_ownership",
-    "text_over_visual": "text_over_visual",
     "text_over_visual_component": "text_over_visual",
-    "visual_overcapture": "visual_overcapture",
     "visual_clip_overcaptures_translated_component": "visual_overcapture",
     "visual_clip_undercaptures_source": "visual_undercapture",
     "visual_clip_undercaptures_owned_block": "visual_undercapture",
@@ -71,7 +68,6 @@ OWNERSHIP_ISSUE_CATEGORY_BY_CODE = {
     "invalid_owner": "invalid_ownership",
     "invalid_component_kind": "invalid_ownership",
     "invalid_confidence": "invalid_ownership",
-    "ownership_violation": "ownership_violation",
 }
 
 
@@ -82,18 +78,7 @@ class VisualQaReport:
     issue_count: int
     error_count: int
     warning_count: int
-
-
-def load_fitz():
-    if str(VENDOR_ROOT) not in sys.path:
-        sys.path.insert(0, str(VENDOR_ROOT))
-    try:
-        import fitz
-    except ImportError as exc:
-        raise SystemExit(
-            "PyMuPDF is required for visual QA. Install with: python3 -m pip install --target vendor pymupdf"
-        ) from exc
-    return fitz
+    payload: dict | None = None
 
 
 def load_page_image(path: str | Path, mode: str = "RGB") -> Image.Image:
@@ -130,8 +115,11 @@ def _bbox_tuple(bbox) -> tuple[float, float, float, float]:
     return tuple(float(value) for value in bbox)
 
 
-def _ledger_by_block_id(plan) -> dict[str, object]:
-    return {str(entry.block_id): entry for entry in plan.ledger}
+def _ledger_entries_by_block_id(plan) -> dict[str, list]:
+    entries: dict[str, list] = {}
+    for entry in plan.ledger:
+        entries.setdefault(str(entry.block_id), []).append(entry)
+    return entries
 
 
 def _has_component_ownership_metadata(plan) -> bool:
@@ -149,15 +137,9 @@ def _classification_for_item(item, classifications_by_id: Mapping[str, str]) -> 
     return ""
 
 
-def _block_bbox(block) -> tuple[float, float, float, float]:
-    if "bbox" in block:
-        return _bbox_tuple(block["bbox"])
-    return _bbox_tuple(block_bbox(block))
-
-
-def _body_source_block_overcaptured(block_bbox, clip_bbox) -> bool:
-    area = bbox_area(block_bbox)
-    return area > 0 and bbox_overlap_area(block_bbox, clip_bbox) >= area * 0.35
+def _body_source_block_overcaptured(box, clip_bbox) -> bool:
+    area = bbox_area(box)
+    return area > 0 and bbox_overlap_area(box, clip_bbox) >= area * 0.35
 
 
 def _visual_source_block_undercaptured(block_bbox, clip_bbox) -> bool:
@@ -178,25 +160,16 @@ def _clip_union_for_source_ids(items) -> dict[str, tuple[float, float, float, fl
     return {source_id: bbox_union(boxes) for source_id, boxes in boxes_by_id.items()}
 
 
-def _translated_block_explains_dark_excess(dark_bbox, clip_bbox, blocks_by_id, ledger_by_id, source_ids) -> bool:
-    excess_boxes = _dark_excess_boxes(dark_bbox, clip_bbox)
+def _translated_block_explains_dark_excess(excess_boxes, translated_block_boxes, source_ids) -> bool:
     if not excess_boxes:
         return False
-    for excess in excess_boxes:
-        for block_id, block in blocks_by_id.items():
-            if block_id in source_ids:
-                continue
-            entry = ledger_by_id.get(block_id)
-            if entry is None or entry.classification not in NORMAL_TRANSLATED_CLASSES:
-                continue
-            if not source_requires_chinese_translation(str(block.get("text", ""))):
-                continue
-            block_box = _block_bbox(block)
-            if bbox_overlap_area(excess, block_box) > 0:
-                break
-        else:
-            return False
-    return True
+    return all(
+        any(
+            block_id not in source_ids and bbox_overlap_area(excess, box) > 0
+            for block_id, box in translated_block_boxes
+        )
+        for excess in excess_boxes
+    )
 
 
 def _dedupe_protected_regions(regions: list[dict]) -> list[dict]:
@@ -299,19 +272,6 @@ def _dark_bbox_exceeds_clip_edge(dark_bbox, clip_bbox, tolerance: float) -> bool
     )
 
 
-def _dark_excess_boxes(dark_bbox, clip_bbox) -> list[tuple[float, float, float, float]]:
-    excess_boxes = []
-    if dark_bbox[0] < clip_bbox[0]:
-        excess_boxes.append((dark_bbox[0], dark_bbox[1], min(clip_bbox[0], dark_bbox[2]), dark_bbox[3]))
-    if dark_bbox[1] < clip_bbox[1]:
-        excess_boxes.append((dark_bbox[0], dark_bbox[1], dark_bbox[2], min(clip_bbox[1], dark_bbox[3])))
-    if dark_bbox[2] > clip_bbox[2]:
-        excess_boxes.append((max(clip_bbox[2], dark_bbox[0]), dark_bbox[1], dark_bbox[2], dark_bbox[3]))
-    if dark_bbox[3] > clip_bbox[3]:
-        excess_boxes.append((dark_bbox[0], max(clip_bbox[3], dark_bbox[1]), dark_bbox[2], dark_bbox[3]))
-    return [box for box in excess_boxes if bbox_area(box) > 0]
-
-
 COMPONENT_CLIP_MINOR_EDGE_BLEED_PT = 2.5
 
 
@@ -346,19 +306,15 @@ def _excess_box_falls_between_sibling_gap(excess_box, clip_bbox, siblings) -> bo
 
 
 def _split_regions_explain_dark_excess(
-    dark_bbox,
+    excess_boxes,
     clip_bbox,
     item,
     item_index: int,
     items,
-    blocks_by_id,
-    ledger_by_id,
+    translated_block_boxes,
     source_ids,
 ) -> bool:
-    if not str(item.component_id or ""):
-        return False
-    excess_boxes = _dark_excess_boxes(dark_bbox, clip_bbox)
-    if not excess_boxes:
+    if not str(item.component_id or "") or not excess_boxes:
         return False
     sibling_boxes = [
         _bbox_tuple(candidate.bbox)
@@ -367,16 +323,9 @@ def _split_regions_explain_dark_excess(
         and candidate.kind == "original_image_clip"
         and _image_clip_items_are_siblings(item, candidate)
     ]
-    explanation_boxes = list(sibling_boxes)
-    for block_id, block in blocks_by_id.items():
-        if block_id in source_ids:
-            continue
-        entry = ledger_by_id.get(block_id)
-        if entry is None or entry.classification not in NORMAL_TRANSLATED_CLASSES:
-            continue
-        if not source_requires_chinese_translation(str(block.get("text", ""))):
-            continue
-        explanation_boxes.append(_block_bbox(block))
+    explanation_boxes = list(sibling_boxes) + [
+        box for block_id, box in translated_block_boxes if block_id not in source_ids
+    ]
     if not explanation_boxes:
         return False
     for box in excess_boxes:
@@ -410,9 +359,8 @@ def _image_clip_items_are_siblings(left, right) -> bool:
 
 
 def _planned_image_clips_explain_dark_excess(
-    dark_bbox, clip_bbox, item_index: int, items, *, grayscale, page_size, darkness_threshold,
+    excess_boxes, item_index: int, items, *, grayscale, page_size, darkness_threshold,
 ) -> bool:
-    excess_boxes = _dark_excess_boxes(dark_bbox, clip_bbox)
     if not excess_boxes:
         return False
 
@@ -450,8 +398,9 @@ def detect_image_clip_boundary_issues(
     page_num = plan.page_num
     issues = []
     items = plan.items
-    ledger_by_id = _ledger_by_block_id(plan)
+    ledger_entries_by_id = _ledger_entries_by_block_id(plan)
     blocks_by_id = {str(block["id"]): block for block in (source_blocks or [])}
+    component_by_id = {str(component.component_id): component for component in plan.components}
     ownership_aware = _has_component_ownership_metadata(plan)
 
     def body_source_requires_translation(block_id: str) -> bool:
@@ -460,23 +409,36 @@ def detect_image_clip_boundary_issues(
             return True
         return source_requires_chinese_translation(str(block.get("text", "")))
 
-    body_block_ids = {
-        block_id
-        for block_id, entry in ledger_by_id.items()
-        if entry.classification == "body"
-        and body_source_requires_translation(block_id)
-        and (
-            str(entry.component_kind or "") == "translated_text"
-            if ownership_aware
-            else True
-        )
-    }
-    visual_ledger_ids = {
-        block_id
-        for block_id, entry in ledger_by_id.items()
-        if str(entry.component_kind or "") == "visual"
-        and str(entry.render_kind or "") == "original_image_clip"
-    }
+    visual_entries_by_id: dict[str, list] = {}
+    body_entries_by_id: dict[str, list] = {}
+    for block_id, entries in ledger_entries_by_id.items():
+        visual_entries = [
+            entry
+            for entry in entries
+            if str(entry.component_kind or "") == "visual"
+            and str(entry.render_kind or "") == "original_image_clip"
+        ]
+        if visual_entries:
+            visual_entries_by_id[block_id] = visual_entries
+        body_entries = [
+            entry
+            for entry in entries
+            if entry.classification == "body"
+            and body_source_requires_translation(block_id)
+            and (
+                str(entry.component_kind or "") == "translated_text"
+                if ownership_aware
+                else True
+            )
+        ]
+        if body_entries:
+            body_entries_by_id[block_id] = body_entries
+    translated_block_boxes = [
+        (block_id, block_bbox(block))
+        for block_id, block in blocks_by_id.items()
+        if any(entry.classification in NORMAL_TRANSLATED_CLASSES for entry in ledger_entries_by_id.get(block_id, ()))
+        and source_requires_chinese_translation(str(block.get("text", "")))
+    ]
     clip_union_by_source_id = _clip_union_for_source_ids(items)
     with _grayscale_source(source_image_path, grayscale) as grayscale:
         for item_index, item in enumerate(items):
@@ -492,28 +454,25 @@ def detect_image_clip_boundary_issues(
             )
             source_ids = item.source_ids
             if dark_bbox is not None and _dark_bbox_exceeds_clip_edge(dark_bbox, clip_bbox, edge_tolerance):
+                excess_boxes = subtract_bbox(dark_bbox, clip_bbox)
                 if not _planned_image_clips_explain_dark_excess(
-                    dark_bbox,
-                    clip_bbox,
+                    excess_boxes,
                     item_index,
                     items,
                     grayscale=grayscale,
                     page_size=page_size,
                     darkness_threshold=darkness_threshold,
                 ) and not _split_regions_explain_dark_excess(
-                    dark_bbox,
+                    excess_boxes,
                     clip_bbox,
                     item,
                     item_index,
                     items,
-                    blocks_by_id,
-                    ledger_by_id,
+                    translated_block_boxes,
                     set(source_ids),
                 ) and not _translated_block_explains_dark_excess(
-                    dark_bbox,
-                    clip_bbox,
-                    blocks_by_id,
-                    ledger_by_id,
+                    excess_boxes,
+                    translated_block_boxes,
                     set(source_ids),
                 ):
                     issues.append(
@@ -529,11 +488,19 @@ def detect_image_clip_boundary_issues(
                         )
                     )
 
-            for source_id in sorted(set(source_ids) & visual_ledger_ids):
+            for source_id in sorted(set(source_ids) & visual_entries_by_id.keys()):
                 block = blocks_by_id.get(source_id)
                 if block is None:
                     continue
-                undercapture_bbox = _block_bbox(block)
+                is_mixed_split = source_id in body_entries_by_id
+                visual_entry = visual_entries_by_id[source_id][0]
+                visual_component = component_by_id.get(str(visual_entry.component_id or ""))
+                if is_mixed_split:
+                    if visual_component is None:
+                        continue
+                    undercapture_bbox = _bbox_tuple(visual_component.source_bbox)
+                else:
+                    undercapture_bbox = block_bbox(block)
                 source_clip_bbox = clip_union_by_source_id.get(source_id, clip_bbox)
                 if not _visual_source_block_undercaptured(undercapture_bbox, source_clip_bbox):
                     continue
@@ -550,14 +517,23 @@ def detect_image_clip_boundary_issues(
                     )
                 )
 
-            for source_id in sorted(body_block_ids):
+            for source_id in sorted(body_entries_by_id):
                 block = blocks_by_id.get(source_id)
-                if block is None:
+                is_mixed_split = source_id in visual_entries_by_id
+                body_entry = body_entries_by_id[source_id][0]
+                body_component = component_by_id.get(str(body_entry.component_id or ""))
+                if is_mixed_split:
+                    if body_component is None:
+                        continue
+                    overcapture_bbox = _bbox_tuple(body_component.source_bbox)
+                    if not _body_source_block_overcaptured(overcapture_bbox, clip_bbox):
+                        continue
+                elif block is None:
                     if source_id not in source_ids:
                         continue
                     overcapture_bbox = clip_bbox
                 else:
-                    overcapture_bbox = _block_bbox(block)
+                    overcapture_bbox = block_bbox(block)
                     if not _body_source_block_overcaptured(overcapture_bbox, clip_bbox):
                         continue
                 issues.append(
@@ -582,47 +558,29 @@ def detect_geometry_issues(
     page_tolerance: float = 6.0,
 ) -> list[VisualQaIssue]:
     page_num = plan.page_num
-    width, height = page_size
-    issues = []
-    items = plan.items
-    protected_items = [
-        item
-        for item in items
-        if item.kind == "original_image_clip"
-    ]
-    text_items = [
-        item
-        for item in items
-        if item.kind in TEXT_RENDER_KINDS
-        and bbox_area(_bbox_tuple(item.bbox)) > 0
+    issues = [
+        VisualQaIssue(
+            category="page_bounds",
+            severity="error",
+            page_num=page_num,
+            message="render item outside page bounds",
+            source_ids=item.source_ids,
+            bbox=_bbox_tuple(item.bbox),
+            render_kind=str(item.kind),
+        )
+        for item in plan_bounds_violations(plan, page_size, page_tolerance=page_tolerance)
     ]
 
-    for item in items:
-        bbox = _bbox_tuple(item.bbox)
-        if (
-            bbox[0] < -page_tolerance
-            or bbox[1] < -page_tolerance
-            or bbox[2] > width + page_tolerance
-            or bbox[3] > height + page_tolerance
-        ):
-            issues.append(
-                VisualQaIssue(
-                    category="page_bounds",
-                    severity="error",
-                    page_num=page_num,
-                    message="render item outside page bounds",
-                    source_ids=item.source_ids,
-                    bbox=bbox,
-                    render_kind=str(item.kind),
-                )
-            )
-
-    for item in text_items:
+    overlaps_by_text: dict[int, tuple[object, list[dict]]] = {}
+    for item, protected_item in plan_protected_overlap_violations(plan):
+        if bbox_area(item.bbox) <= 0:
+            continue
+        overlaps_by_text.setdefault(id(item), (item, []))[1].append(
+            {"bbox": protected_item.bbox, "source_ids": protected_item.source_ids}
+        )
+    for item, regions in overlaps_by_text.values():
         item_bbox = _bbox_tuple(item.bbox)
-        regions = [{"bbox": image.bbox, "source_ids": image.source_ids}
-                   for image in overlapping_protected_items(item, protected_items, plan.components)]
         for protected_region in _dedupe_protected_regions(regions):
-            protected_source_ids = protected_region["source_ids"]
             issues.append(
                 VisualQaIssue(
                     category="text_protected_overlap",
@@ -633,30 +591,23 @@ def detect_geometry_issues(
                     bbox=item_bbox,
                     render_kind=str(item.kind),
                     artifact_paths={
-                        "protected_source_ids": ",".join(protected_source_ids)
+                        "protected_source_ids": ",".join(protected_region["source_ids"])
                     },
                 )
             )
 
-    for left_idx, left in enumerate(text_items):
-        left_bbox = _bbox_tuple(left.bbox)
-        for right in text_items[left_idx + 1 :]:
-            left_ids = left.source_ids
-            right_ids = right.source_ids
-            right_bbox = _bbox_tuple(right.bbox)
-            if not text_boxes_significantly_overlap(left_bbox, right_bbox):
-                continue
-            issues.append(
-                VisualQaIssue(
-                    category="text_overlap",
-                    severity="error",
-                    page_num=page_num,
-                    message="text overlaps unrelated text",
-                    source_ids=left_ids + right_ids,
-                    bbox=bbox_union((left_bbox, right_bbox)),
-                    render_kind="text",
-                )
+    for left, right in plan_text_overlap_violations(plan):
+        issues.append(
+            VisualQaIssue(
+                category="text_overlap",
+                severity="error",
+                page_num=page_num,
+                message="text overlaps unrelated text",
+                source_ids=left.source_ids + right.source_ids,
+                bbox=bbox_union((_bbox_tuple(left.bbox), _bbox_tuple(right.bbox))),
+                render_kind="text",
             )
+        )
     return issues
 
 
@@ -689,37 +640,11 @@ def _is_body_flow_text_item(item, classifications_by_id: Mapping[str, str]) -> b
 
 
 def _same_body_flow_column(left_bbox, right_bbox) -> bool:
-    overlap = bbox_overlap_width(left_bbox, right_bbox)
-    min_width = min(max(0.0, left_bbox[2] - left_bbox[0]), max(0.0, right_bbox[2] - right_bbox[0]))
-    return min_width > 0 and overlap >= min_width * 0.55
+    return boxes_share_column(left_bbox, right_bbox, overlap_ratio=0.55)
 
 
 def _body_flow_lanes(body_items) -> list[list]:
-    lanes: list[list] = []
-    lane_boxes: list[tuple[float, float, float, float]] = []
-    for item in sorted(
-        body_items,
-        key=lambda candidate: (
-            _bbox_tuple(candidate.bbox)[0],
-            _bbox_tuple(candidate.bbox)[1],
-        ),
-    ):
-        item_bbox = _bbox_tuple(item.bbox)
-        target_idx = None
-        for lane_idx, lane_bbox in enumerate(lane_boxes):
-            if _same_body_flow_column(lane_bbox, item_bbox):
-                target_idx = lane_idx
-                break
-        if target_idx is None:
-            lanes.append([item])
-            lane_boxes.append(item_bbox)
-            continue
-        lanes[target_idx].append(item)
-        lane_boxes[target_idx] = bbox_union([lane_boxes[target_idx], item_bbox])
-    return [
-        sorted(lane, key=lambda candidate: _bbox_tuple(candidate.bbox)[1])
-        for lane in lanes
-    ]
+    return cluster_vertical_lanes(body_items, lambda item: item.bbox, overlap_ratio=0.55)
 
 
 def _bbox_blocks_body_flow_gap(candidate_bbox, gap_bbox) -> bool:
@@ -957,6 +882,7 @@ def write_visual_qa_report(
         issue_count=payload["issue_count"],
         error_count=payload["error_count"],
         warning_count=payload["warning_count"],
+        payload=payload,
     )
 
 

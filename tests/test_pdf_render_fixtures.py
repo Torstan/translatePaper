@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest import mock
 
 import ownership
+import qa_visual
 import render_plan
 import pipeline as pdf
 from tests.pdf_render_fixture_runner import (
@@ -17,7 +18,7 @@ PAGE_SIZE = (623, 801)
 
 
 class PdfRenderFixtureRunnerTests(unittest.TestCase):
-    def test_golden_pages_build_and_match_render_plan_assertions_without_codex(self):
+    def test_golden_pages_build_and_match_render_plan_and_visual_qa_without_codex(self):
         for document, expected_pages in (("wait-free", [3, 15, 17, 25]), ("bert", [9, 12, 15])):
             seen = []
             with mock.patch.object(pdf.translation_batch, "run_batches", side_effect=AssertionError("Codex translation was invoked")):
@@ -26,6 +27,17 @@ class PdfRenderFixtureRunnerTests(unittest.TestCase):
                         self.assertEqual(fixture.plan.page_num, fixture.page_num)
                         self.assertTrue(fixture.plan.items)
                         self.assertEqual(render_plan.validate_plan_layout(fixture.plan, PAGE_SIZE), [])
+                        geometry_issues = qa_visual.detect_geometry_issues(fixture.plan, PAGE_SIZE)
+                        if (document, fixture.page_num) == ("wait-free", 25):
+                            # Raw OCR source blocks p025b0007..p025b0015 sit inside reference block p025b0006.
+                            self.assertEqual({i.category for i in geometry_issues}, {"text_overlap"})
+                        else:
+                            self.assertEqual(geometry_issues, [])
+                        self.assertEqual(qa_visual.detect_style_issues(fixture.plan), [])
+                        self.assertEqual(
+                            [i for i in qa_visual.detect_ownership_issues(fixture.plan) if i.severity == "error"],
+                            [],
+                        )
                         assert_render_plan_fixture(fixture)
                         seen.append(fixture.page_num)
             self.assertEqual(seen, expected_pages)

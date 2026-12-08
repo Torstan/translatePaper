@@ -1,7 +1,7 @@
 import math
 import re
 
-from geometry import bbox_center, block_bbox
+from geometry import bbox_center, bbox_overlap_height, bbox_overlap_width, block_bbox
 
 
 HEURISTIC_HEADING_MAX_CHARS = 120
@@ -112,24 +112,21 @@ def is_trivial_keep(text: str) -> bool:
     return False
 
 
-def is_table_caption_line(text: str) -> bool:
+def _matches_caption_line(text: str, prefix_pattern: str) -> bool:
     normalized = re.sub(r"\s+", "", normalize_text(text).strip().lower())
-    return bool(re.match(rf"^table{VISUAL_CAPTION_NUMBER_PATTERN}[:.|]", normalized))
+    return bool(re.match(rf"^{prefix_pattern}{VISUAL_CAPTION_NUMBER_PATTERN}[:.|]", normalized))
 
 
 def is_visual_caption_line(text: str) -> bool:
-    normalized = re.sub(r"\s+", "", normalize_text(text).strip().lower())
-    return bool(re.match(rf"^(fig\.?|figure|table){VISUAL_CAPTION_NUMBER_PATTERN}[:.|]", normalized))
+    return _matches_caption_line(text, "(?:fig\\.?|figure|table)")
 
 
 def is_table_caption(text: str) -> bool:
-    first_line = normalize_text(text).split("\n", 1)[0].strip()
-    return is_table_caption_line(first_line)
+    return _matches_caption_line(normalize_text(text).split("\n", 1)[0], "table")
 
 
 def is_visual_caption(text: str) -> bool:
-    first_line = normalize_text(text).split("\n", 1)[0].strip()
-    return is_visual_caption_line(first_line)
+    return is_visual_caption_line(normalize_text(text).split("\n", 1)[0])
 
 
 def contains_visual_caption(text: str) -> bool:
@@ -166,8 +163,6 @@ def is_formula_like(text: str) -> bool:
     formula_symbol_pattern = r"[=+\-−*/_|{}()[\]<>≤≥∈∉∑Σαβγπσϕφμ]"
     symbol_count = len(re.findall(formula_symbol_pattern, compact))
     word_count = len(re.findall(r"[A-Za-z]{3,}", stripped))
-    if word_count >= 2 and not re.search(formula_symbol_pattern, compact):
-        return False
     if word_count >= 3 and re.search(r"\bis\b", stripped, flags=re.I) and symbol_count <= 4:
         return False
     return len(compact) >= 8 and symbol_count >= 3 and word_count <= 3
@@ -716,10 +711,6 @@ def mark_running_headers(pages, lines_by_page=None):
     return result
 
 
-def contains_reference_item(text: str) -> bool:
-    return looks_like_reference_item(text)
-
-
 def reference_block_ids(blocks) -> set[str]:
     sorted_blocks = sorted(blocks, key=lambda item: (item["yMin"], item["xMin"]))
     first_reference_y = None
@@ -743,7 +734,7 @@ def reference_block_ids(blocks) -> set[str]:
         for block in sorted_blocks
         if normalize_text(block.get("text", ""))
         and not is_page_number(normalize_text(block.get("text", "")))
-        and (starts_reference_item(block.get("text", "")) or contains_reference_item(block.get("text", "")))
+        and (starts_reference_item(block.get("text", "")) or looks_like_reference_item(block.get("text", "")))
     ]
     ids = {block["id"] for block in seed_blocks}
     if not seed_blocks:
@@ -758,14 +749,9 @@ def reference_block_ids(blocks) -> set[str]:
 
 
 def _block_horizontal_overlap_ratio(a, b) -> float:
-    left = max(a["xMin"], b["xMin"])
-    right = min(a["xMax"], b["xMax"])
-    if right <= left:
-        return 0.0
+    overlap = bbox_overlap_width(block_bbox(a), block_bbox(b))
     width = min(a["xMax"] - a["xMin"], b["xMax"] - b["xMin"])
-    if width <= 0:
-        return 0.0
-    return (right - left) / width
+    return overlap / width if width > 0 else 0.0
 
 
 def same_reference_column(block, seed) -> bool:
@@ -810,7 +796,7 @@ def page_looks_like_reference_continuation(blocks) -> bool:
     top_blocks = [block for block in non_page_blocks[:8] if block["yMin"] <= 260.0]
     return any(
         starts_reference_item(block.get("text", ""))
-        or contains_reference_item(block.get("text", ""))
+        or looks_like_reference_item(block.get("text", ""))
         or block_looks_like_reference_continuation(block)
         for block in top_blocks
     )
@@ -836,7 +822,7 @@ def apply_reference_continuation(blocks, classes: dict[str, str], in_reference_s
 
 
 def same_heading_line(block, other) -> bool:
-    vertical = min(block["yMax"], other["yMax"]) - max(block["yMin"], other["yMin"])
+    vertical = bbox_overlap_height(block_bbox(block), block_bbox(other))
     min_height = max(1.0, min(block["yMax"] - block["yMin"], other["yMax"] - other["yMin"]))
     return vertical / min_height >= 0.45 and other["xMin"] >= block["xMax"]
 
@@ -1366,7 +1352,7 @@ def translation_appears_untranslated(source_text: str, translated_text: str) -> 
 
     chinese_chars = cjk_char_count(translated)
     words = latin_words(translated)
-    function_words = sum(1 for word in words if word.lower() in ENGLISH_FUNCTION_WORDS)
+    function_words = english_function_word_count(translated)
     latin_chars = sum(len(word) for word in words)
     if chinese_chars >= 20:
         return False

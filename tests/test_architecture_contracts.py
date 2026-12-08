@@ -243,7 +243,7 @@ class QaContractTests(unittest.TestCase):
                 doc.save(output)
             job = {"job_dir": root, "plans_dir": root / "plans", "pages_dir": root / "pages"}
             with self.assertRaisesRegex(RuntimeError, "deterministic QA"):
-                pipeline.run_qa_for_job([(2, [source])], {}, job, (623, 801),
+                pipeline.run_qa_for_job([(2, [source])], job, (623, 801),
                     pipeline.DocumentOptions(qa=True, strict_qa=True), output,
                     render_result=render_plan.DocumentRenderResult([plan], {}))
             summary = json.loads((root / "qa_summary.json").read_text())
@@ -266,7 +266,7 @@ class QaContractTests(unittest.TestCase):
             job = {"job_dir": root, "plans_dir": root / "plans", "pages_dir": root / "pages"}
             with patch.object(pipeline.qa, "run_backtranslation", side_effect=RuntimeError("model unavailable")):
                 with self.assertRaisesRegex(RuntimeError, "model unavailable"):
-                    pipeline.run_qa_for_job([(2, [source])], translations, job, (623, 801),
+                    pipeline.run_qa_for_job([(2, [source])], job, (623, 801),
                         pipeline.DocumentOptions(qa=True), output,
                         render_result=render_plan.DocumentRenderResult([plan], translations))
             self.assertTrue((root / "deterministic_quality_report.json").exists())

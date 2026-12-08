@@ -44,7 +44,7 @@ section { border-top:1px solid var(--line); padding:.7rem 0 }
 <a href="#entry"><rect x="66" y="12" width="300" height="50"/><text x="82" y="43">Single PDF or directory CLI</text></a>
 <a href="#source"><rect x="66" y="100" width="300" height="50"/><text x="82" y="131">Source analysis and ownership</text></a>
 <a href="#translation"><rect x="66" y="193" width="300" height="50"/><text x="82" y="224">Translation batches and repairs</text></a>
-<a href="#drawing"><rect x="66" y="285" width="300" height="50"/><text x="82" y="316">Vector or raster plan validation</text></a>
+<a href="#drawing"><rect x="66" y="285" width="300" height="50"/><text x="82" y="316">Vector render-plan validation</text></a>
 <rect x="66" y="388" width="300" height="50"/><text x="82" y="419">Translated PDF and plan artifacts</text>
 <text x="482" y="130">Poppler · PyMuPDF · conditional RapidOCR</text>
 <text x="482" y="223">Codex CLI · per-job response cache</text>
@@ -62,12 +62,11 @@ section { border-top:1px solid var(--line); padding:.7rem 0 }
 <section id="translation"><h2>Translation validates each response before caching it</h2>
 <div class="flow">Fixed batches → request-key lookup → Codex on miss → validated response → final text</div>
 <p>Page workers execute prepared batches. The batch runner checks IDs and text fields before saving validated responses. The document workflow repairs cross-page sentences and cleans text for rendering. Exhausted retries fail the job. <a href="translation_batch.py">Batch execution and cache</a> · <a href="pipeline.py">Finalization</a></p></section>
-<section id="drawing"><h2>Each renderer validates its own coordinates</h2>
+<section id="drawing"><h2>Vector rendering validates PDF-point plans before drawing</h2>
 <div class="flow">Vector items → fit PDF-point boxes → validate ownership, coverage and text → draw</div>
-<div class="flow">Raster items → fit pixel boxes → validate bounds, fit and protection → compose page PNGs → PDF</div>
-<p>Plans preserve source and output page numbers. The coverage ledger derives from current items and source obligations. Original selectable text can overlay a native source image. Protected visual clips use the shared overlap rule. Invalid plans can be saved with their diagnostics. <a href="render_plan.py">Plan and ledger</a> · <a href="layout.py">Layout and fit</a> · <a href="render_pdf.py">PDF drawing</a> · <a href="DECISIONS.md">Validation decision</a></p></section>
+<p>Plans preserve source and output page numbers. The coverage ledger derives from current items and source obligations. Native source images are planned before layout, and original selectable text can overlay a native source image where its source component covers the intersection. Protected visual clips use the shared overlap rule. Invalid plans can be saved with their diagnostics. <a href="render_plan.py">Plan and ledger</a> · <a href="layout.py">Layout and fit</a> · <a href="render_pdf.py">PDF drawing</a> · <a href="DECISIONS.md">Validation decision</a></p></section>
 <section id="qa"><h2>Optional QA reads the actual rendering result</h2>
-<div class="flow">Actual plans and PDF → deterministic checks → vector visual QA → semantic QA → summary</div>
-<p>Vector visual QA checks the final geometry and source-image clips and can render the output PDF to PNG. Semantic QA sends selected translations to Codex for backtranslation. Reports record separate outcomes before the document workflow applies strict acceptance. The output PDF may already exist when QA fails. <a href="qa_visual.py">Visual QA</a> · <a href="qa_semantic.py">Semantic QA</a> · <a href="README.md#qa-artifacts">Artifacts and options</a></p></section>
+<div class="flow">Actual plans and PDF → deterministic checks → visual QA → semantic QA → summary</div>
+<p>Visual QA checks the final vector geometry, styles, ownership diagnostics, and source-image clips, and can render the output PDF to PNG. Semantic QA sends selected translations to Codex for backtranslation. Reports record separate outcomes before the document workflow applies strict acceptance. The output PDF may already exist when QA fails. <a href="qa_visual.py">Visual QA</a> · <a href="qa_semantic.py">Semantic QA</a> · <a href="README.md#qa-artifacts">Artifacts and options</a></p></section>
 </main>
 </html>

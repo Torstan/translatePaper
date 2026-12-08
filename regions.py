@@ -45,6 +45,9 @@ from classify import (
 )
 
 
+FORMULA_COLUMN_FRACTION = 0.52
+FORMULA_PAD_TOP_PX = 8
+FORMULA_PAD_BOTTOM_PX = 4
 FULL_PAGE_IMAGE_AREA_FRACTION = 0.70
 EDGE_ICON_MAX_SIZE_PT = 40.0
 IMAGE_ROW_GROUP_MIN_COUNT = 3
@@ -63,21 +66,6 @@ VISUAL_CLIP_PIXEL_FINAL_PAD_PT = 3.0
 CODE_COMMENT_MARKER_MAX_GAP_PT = 72.0
 CODE_COMMENT_MARKER_COLUMN_TOLERANCE_PT = 10.0
 CODE_COMMENT_MARKER_CONTEXT_Y_PT = 180.0
-
-
-def bbox_to_px_box(bbox, dpi: int, page_width: int, page_height: int, pad: int = 3):
-    x0, y0, x1, y1 = bbox
-    scale = dpi / 72.0
-    return (
-        max(0, int(x0 * scale) - pad),
-        max(0, int(y0 * scale) - pad),
-        min(page_width, int(x1 * scale) + pad),
-        min(page_height, int(y1 * scale) + pad),
-    )
-
-
-def block_to_px_box(block, dpi: int, page_width: int, page_height: int, pad: int = 2):
-    return bbox_to_px_box(block_bbox(block), dpi, page_width, page_height, pad)
 
 
 def build_ocr_preserve_groups(ocr_lines, page_width_px: int, page_height_px: int):
@@ -192,19 +180,13 @@ def grouped_image_row_clips(image_entries, page_size) -> list[dict]:
         row_bbox = bbox_union([entry["bbox"] for entry in entries])
         if row_bbox[2] - row_bbox[0] < IMAGE_ROW_GROUP_MIN_SPAN_PT:
             continue
-        base = clamped_expanded_bbox(
-            row_bbox,
-            page_size,
-            pad_x=IMAGE_ROW_CLIP_PAD_X_PT,
-            pad_y=0.0,
-        )
         clips.append(
             {
                 "bbox": clamp_bbox(
                     (
-                        base[0],
+                        row_bbox[0] - IMAGE_ROW_CLIP_PAD_X_PT,
                         row_bbox[1] - IMAGE_ROW_CLIP_PAD_TOP_PT,
-                        base[2],
+                        row_bbox[2] + IMAGE_ROW_CLIP_PAD_X_PT,
                         row_bbox[3] + IMAGE_ROW_CLIP_PAD_BOTTOM_PT,
                     ),
                     page_size,
@@ -213,14 +195,6 @@ def grouped_image_row_clips(image_entries, page_size) -> list[dict]:
             }
         )
     return clips
-
-
-def block_area_pt(block) -> float:
-    return bbox_area(block_bbox(block))
-
-
-def block_overlap_area_pt(a, b) -> float:
-    return bbox_overlap_area(block_bbox(a), block_bbox(b))
 
 
 def merge_bbox_line_fragments(lines, *, tolerance=2.2, keep_empty=False) -> list[dict]:
@@ -272,17 +246,6 @@ def dark_pixel_bbox(image: Image.Image, bbox, page_size, *, darkness_threshold: 
     )
 
 
-def dark_pixel_bbox_in_source_image(
-    source_image_path: Path | None, search_box, page_size, *, darkness_threshold: int = 245,
-) -> tuple[float, float, float, float] | None:
-    image = load_optional_source_grayscale(source_image_path, page_size)
-    if image is None:
-        return None
-    with image:
-        bounds = dark_pixel_bbox(image, search_box, page_size, darkness_threshold=darkness_threshold)
-    return clamp_bbox(bounds, page_size) if bounds is not None else None
-
-
 def visual_clip_bbox(
     region_bbox,
     page_size,
@@ -307,11 +270,15 @@ def visual_clip_bbox(
     )
     if page_num > 1 and search_box[1] < 62.0 < search_box[3]:
         search_box = (search_box[0], 62.0, search_box[2], search_box[3])
-    pixel_bbox = dark_pixel_bbox_in_source_image(source_image_path, search_box, page_size)
-    if pixel_bbox is None:
+    image = load_optional_source_grayscale(source_image_path, page_size)
+    if image is None:
+        return base_bbox
+    with image:
+        bounds = dark_pixel_bbox(image, search_box, page_size)
+    if bounds is None:
         return base_bbox
     return clamped_expanded_bbox(
-        pixel_bbox,
+        clamp_bbox(bounds, page_size),
         page_size,
         pad_x=pixel_final_pad,
         pad_y=pixel_final_pad,
@@ -516,14 +483,14 @@ def cap_visual_bbox_around_large_prose(region_bbox, blocks, classes, visual_ids,
     return capped
 
 
-def is_code_comment_marker_text(text: str) -> bool:
-    normalized = normalize_text(text)
-    return normalized in {"*", "/*", "/**", "*/"} or bool(re.fullmatch(r"/{2,3}", normalized))
-
-
 def is_code_comment_delimiter_text(text: str) -> bool:
     normalized = normalize_text(text)
     return normalized in {"/*", "/**", "*/"} or bool(re.fullmatch(r"/{2,3}", normalized))
+
+
+def is_code_comment_marker_text(text: str) -> bool:
+    normalized = normalize_text(text)
+    return normalized == "*" or is_code_comment_delimiter_text(normalized)
 
 
 def code_comment_has_delimiter_context(candidate, blocks, search=None) -> bool:
@@ -850,7 +817,7 @@ def expand_visual_regions_with_upper_labels(blocks, regions: list[dict], *, max_
             region_box = region["bbox"]
             group = []
             for block in sorted_blocks:
-                if block["id"] in consumed or block["id"] in region["source_ids"]:
+                if block["id"] in consumed:
                     continue
                 if is_standalone_heading_pair_member(block, sorted_blocks):
                     continue
@@ -891,7 +858,7 @@ def diagram_label_candidate_above_caption(block, caption_box) -> bool:
     height = box[3] - box[1]
     if width > 180.0 or height > 92.0 or len(text) > 120:
         return False
-    if is_formula_or_code_block(text) or is_formula_like(text):
+    if is_formula_or_code_block(text):
         return True
     if any(0x1D400 <= ord(char) <= 0x1D7FF for char in text):
         return True
@@ -907,7 +874,7 @@ def diagram_label_candidate_above_caption(block, caption_box) -> bool:
     return text in {"…", "⊕"}
 
 
-def nearest_caption_label_cluster(group: list[dict], caption_box) -> list[dict]:
+def nearest_caption_label_cluster(group: list[dict]) -> list[dict]:
     if not group:
         return []
     clusters = []
@@ -956,7 +923,7 @@ def diagram_regions_above_visual_captions(blocks, existing_regions: list[dict]) 
                 continue
             if diagram_label_candidate_above_caption(block, caption_box):
                 group.append(block)
-        group = nearest_caption_label_cluster(group, caption_box)
+        group = nearest_caption_label_cluster(group)
         if len(group) < 3:
             continue
         region_box = bbox_union([block_bbox(block) for block in group])
@@ -1000,41 +967,40 @@ def build_visual_regions(blocks) -> list[dict]:
         short_source_fragment = source_is_short_continuation_fragment(block)
         appendix_heading_marker = has_appendix_heading_title_to_right(block, sorted_blocks)
         explicit_image = (
-            (block.get("preserve_image") or should_preserve_as_image(block))
+            should_preserve_as_image(block)
             and not is_standalone_equation_label(text)
-        ) and not is_body_enumeration_line(text) and (not short_source_fragment or is_numeric_metric_cell(text))
-        explicit_image = explicit_image and not appendix_heading_marker
+            and not is_body_enumeration_line(text)
+            and (not short_source_fragment or is_numeric_metric_cell(text))
+            and not appendix_heading_marker
+        )
         has_caption = contains_visual_caption(text)
         caption_seed = has_caption and not is_large_prose_block(block, text)
         row_cell_seed = is_numeric_metric_cell(text) or is_fragmented_narrow_table_cell(block)
         formula_like = is_formula_like(text)
-        heading_like = is_heading_text(text)
         code_comment_seed = (
             is_code_comment_delimiter_text(text)
             or (
-                is_code_comment_marker_text(text)
-                and code_comment_has_delimiter_context(block, sorted_blocks)
-            )
-            or (
-                is_inline_code_comment_prose_text(text)
+                (is_code_comment_marker_text(text) or is_inline_code_comment_prose_text(text))
                 and code_comment_has_delimiter_context(block, sorted_blocks)
             )
         )
-        code_seed = (
+        non_prose_seed_allowed = (
+            not is_body_enumeration_line(text)
+            and not short_source_fragment
+            and not appendix_heading_marker
+            and not is_heading_text(text)
+            and not is_first_page_translatable_title_area_block(block)
+        )
+        code_seed = non_prose_seed_allowed and (
             is_code_listing_block(text)
             or (is_code_row_text(text) and not formula_like)
             or code_comment_seed
-        ) and not is_body_enumeration_line(text) and not short_source_fragment and not appendix_heading_marker and not heading_like
-        code_seed = code_seed and not is_first_page_translatable_title_area_block(block)
-        formula_seed = (
-            (is_formula_or_code_block(text) or is_code_row_text(text))
-            and not is_standalone_equation_label(text)
-            and not is_body_enumeration_line(text)
-            and not short_source_fragment
-            and not appendix_heading_marker
-            and not heading_like
         )
-        formula_seed = formula_seed and not is_first_page_translatable_title_area_block(block)
+        formula_seed = (
+            non_prose_seed_allowed
+            and (is_formula_or_code_block(text) or is_code_row_text(text))
+            and not is_standalone_equation_label(text)
+        )
         is_visual_seed = explicit_image or caption_seed or formula_seed or code_comment_seed
         if not is_visual_seed:
             continue
@@ -1058,6 +1024,7 @@ def build_visual_regions(blocks) -> list[dict]:
             search = expanded_bbox(seed_box, pad_x=10.0, pad_y=8.0)
         group = []
         group_has_code_comment_prose = False
+        code_comment_marker_search = expanded_bbox(search, pad_y=CODE_COMMENT_MARKER_CONTEXT_Y_PT)
         for other in sorted_blocks:
             other_text = normalize_text(other.get("text", ""))
             if not other_text or other["id"] in consumed:
@@ -1072,10 +1039,6 @@ def build_visual_regions(blocks) -> list[dict]:
                 continue
             other_box = block_bbox(other)
             in_region_search = bbox_intersects(search, other_box) and bbox_contains_point(search, bbox_center(other_box))
-            code_comment_marker_search = expanded_bbox(
-                search,
-                pad_y=CODE_COMMENT_MARKER_CONTEXT_Y_PT,
-            )
             code_comment_prose = (
                 code_seed
                 and is_code_comment_prose_block(other, sorted_blocks, code_comment_marker_search)
@@ -1107,22 +1070,19 @@ def build_visual_regions(blocks) -> list[dict]:
                     group.append(other)
                     continue
                 short_fragment = len(other_text) <= 140
+                visual_body_allowed = (
+                    not is_standalone_equation_label(other_text)
+                    and not source_is_short_continuation_fragment(other)
+                )
                 visual_text = (
                     contains_visual_caption(other_text)
                     or (
-                        is_formula_or_code_block(other_text)
-                        and not is_standalone_equation_label(other_text)
-                        and not source_is_short_continuation_fragment(other)
-                    )
-                    or (
-                        is_code_row_text(other_text)
-                        and not is_standalone_equation_label(other_text)
-                        and not source_is_short_continuation_fragment(other)
-                    )
-                    or (
-                        should_preserve_as_image(other)
-                        and not is_body_enumeration_line(other_text)
-                        and not source_is_short_continuation_fragment(other)
+                        visual_body_allowed
+                        and (
+                            is_formula_or_code_block(other_text)
+                            or is_code_row_text(other_text)
+                            or (should_preserve_as_image(other) and not is_body_enumeration_line(other_text))
+                        )
                     )
                     or (
                         formula_seed

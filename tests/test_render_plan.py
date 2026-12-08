@@ -184,35 +184,6 @@ class DerivedPlanStateTests(unittest.TestCase):
 
 
 class RenderPlanClassificationTests(unittest.TestCase):
-    def test_classify_module_direct_api_matches_pipeline_classification(self):
-        blocks = [
-            block("p101b0001", 101, "2. THE MODEL", x0=90, y0=70, x1=240, y1=88),
-            block(
-                "p101b0002",
-                101,
-                "The automaton receives input events and produces output events.",
-                x0=90,
-                y0=100,
-                x1=480,
-                y1=135,
-            ),
-            block("p101b0003", 101, "101", x0=300, y0=760, x1=316, y1=772),
-            block("p101b0004", 101, "REFERENCES", x0=90, y0=620, x1=180, y1=636),
-            block("p101b0005", 101, "1. LAMPORT, L. Time, clocks.", x0=90, y0=642, x1=420, y1=660),
-        ]
-        visual_regions = [{"source_ids": ["p101b0005"]}]
-
-        self.assertEqual(
-            classify.classify_blocks(blocks, visual_regions),
-            {
-                "p101b0001": "heading",
-                "p101b0002": "body",
-                "p101b0003": "page_number",
-                "p101b0004": "reference",
-                "p101b0005": "reference",
-            },
-        )
-
     def test_classify_module_translation_eligibility_matches_pipeline(self):
         samples = [
             "This paper presents a wait-free implementation for concurrent objects.",
@@ -389,7 +360,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             "appropriate.\""
         )
 
-        self.assertFalse(classify.contains_reference_item(text))
+        self.assertFalse(classify.looks_like_reference_item(text))
         self.assertEqual(
             classify.reference_block_ids([block("p027b0004", 27, text, x0=312, y0=94, x1=541, y1=222)]),
             set(),
@@ -443,7 +414,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
         source_block = block("p001b0011", 1, body, x0=311, y0=213, x1=563, y1=748)
 
         self.assertFalse(classify.looks_like_reference_item_line("[23] introduce a theoretical abstraction for Delta Tuning,"))
-        self.assertFalse(classify.contains_reference_item(body))
+        self.assertFalse(classify.looks_like_reference_item(body))
         self.assertEqual(classify.reference_block_ids([source_block]), set())
 
     def test_reference_signature_extracts_bibliographic_components(self):
@@ -734,18 +705,6 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertEqual(classes["p006b0001"], "page_number")
         self.assertNotEqual(classes["p006b0002"], "page_number")
 
-    def test_build_batches_includes_subheading_class(self):
-        blocks = [
-            block("p001b0001", 1, "3.3 Queues, stacks, and lists", x0=72, y0=100, x1=260, y1=116)
-        ]
-        with (
-            patch.object(pdf, "build_visual_regions", return_value=[]),
-            patch.object(pdf, "classify_blocks", return_value={"p001b0001": "subheading"}),
-        ):
-            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, batch_scope="document")
-
-        self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [["p001b0001"]])
-
     def test_build_batches_excludes_text_covered_by_visual_region(self):
         blocks = [
             block("p001b0001", 1, "Figure 1: architecture", x0=80, y0=100, x1=260, y1=180),
@@ -767,7 +726,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             patch.object(pdf, "build_visual_regions", return_value=visual_regions),
             patch.object(pdf, "classify_blocks", return_value=classes),
         ):
-            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, batch_scope="document")
+            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000)
 
         self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [["p001b0003"]])
 
@@ -785,7 +744,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             patch.object(pdf, "classify_blocks", return_value=classes),
         ):
             result = pdf.build_translation_page_components(1, blocks)
-            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, batch_scope="document")
+            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000)
 
         self.assertEqual(result.translatable_ids, ["p001b0003"])
         self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [["p001b0003"]])
@@ -850,7 +809,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             patch.object(pdf, "build_visual_regions", return_value=visual_regions),
             patch.object(pdf, "classify_blocks", return_value=classes),
         ):
-            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, page_size=(400, 400), batch_scope="document")
+            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, page_size=(400, 400))
 
         self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [["p001b0003"]])
 
@@ -939,36 +898,6 @@ class RenderPlanClassificationTests(unittest.TestCase):
 
         self.assertEqual(covered_by_final_clip, {"p001b0002"})
         self.assertEqual(protected, covered_by_final_clip)
-
-    def test_final_visual_clip_does_not_intrude_into_adjacent_body_column(self):
-        blocks = [
-            block("p016b0012", 16, "MNLI Dev Accuracy", x0=75.566, y0=596.921, x1=81.801, y1=656.282),
-            block(
-                "p016b0038",
-                16,
-                "The results are presented in Table 8. In the table, MASK means that we replace the target token.",
-                x0=307.276,
-                y0=360.528,
-                x1=525.545,
-                y1=641.264,
-            ),
-        ]
-        classes = {"p016b0012": "figure_region", "p016b0038": "body"}
-        region = {
-            "source_ids": ["p016b0012"],
-            "bbox": (70.480, 564.319, 312.094, 763.124),
-        }
-
-        final_bbox, _ = pdf.final_visual_region_bbox(
-            blocks,
-            classes,
-            region,
-            page_size=(623.0, 801.0),
-            page_num=16,
-            visual_ids={"p016b0012"},
-        )
-
-        self.assertLess(final_bbox[2], blocks[1]["xMin"])
 
     def test_formula_visual_clip_is_capped_before_following_translated_prose(self):
         blocks = [
@@ -1235,20 +1164,20 @@ class RenderPlanClassificationTests(unittest.TestCase):
 
     def test_build_batches_includes_structurally_covered_body_rows_for_translation(self):
         cases = (
-            (3, toolformer_prompt_page(omit_block="p003b0013"), "document", ["p003b0005", "p003b0007"]),
-            (3, toolformer_prompt_page(), "page", ["p003b0005", "p003b0007", "p003b0013"]),
-            (4, toolformer_table_page(), "page", ["p004b0008", "p004b0011", "p004b0012"]),
+            (3, toolformer_prompt_page(omit_block="p003b0013"), ["p003b0005", "p003b0007"]),
+            (3, toolformer_prompt_page(), ["p003b0005", "p003b0007", "p003b0013"]),
+            (4, toolformer_table_page(), ["p004b0008", "p004b0011", "p004b0012"]),
         )
-        for page, (blocks, regions), scope, expected_ids in cases:
+        for page, (blocks, regions), expected_ids in cases:
             classes = {b["id"]: "body" if b["id"] in expected_ids else "figure_region" for b in blocks}
             with (
-                self.subTest(page=page, scope=scope),
+                self.subTest(page=page, expected_ids=expected_ids),
                 patch.object(pdf, "build_visual_regions", return_value=regions),
                 patch.object(pdf, "classify_blocks", return_value=classes),
             ):
                 owners = pdf.build_translation_page_components(page, blocks, page_size=(612, 792))
                 batches = pdf.build_translation_batches(
-                    [(page, blocks)], max_chars=7000, page_size=(612, 792), batch_scope=scope,
+                    [(page, blocks)], max_chars=7000, page_size=(612, 792),
                 )
                 self.assertEqual(owners.translatable_ids, expected_ids)
                 self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [expected_ids])
@@ -1766,7 +1695,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
                 patch.object(pdf, "build_visual_regions", return_value=visual_regions),
                 patch.object(pdf, "classify_blocks", return_value=classes),
             ):
-                batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, page_size=(400, 400), job_paths={"bbox_path": bbox_path}, batch_scope="document")
+                batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, page_size=(400, 400), job_paths={"bbox_path": bbox_path})
 
         self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [["p001b0003"]])
 
@@ -1931,7 +1860,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             patch.object(pdf, "build_visual_regions", return_value=[]),
             patch.object(pdf, "classify_blocks", return_value=class_by_id),
         ):
-            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, batch_scope="document")
+            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000)
 
         sent_ids = [item["id"] for batch in batches for item in batch.items]
         self.assertEqual(sent_ids, ["p001b0001", "p001b0002", "p001b0003", "p001b0004"])
@@ -1955,7 +1884,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             patch.object(pdf, "classify_blocks", return_value=classes),
         ):
             result = pdf.build_translation_page_components(1, blocks)
-            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, batch_scope="document")
+            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000)
 
         duplicate_component = next(
             component for component in result.components if component.source_ids == ["p001b0001"]
@@ -1991,7 +1920,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             patch.object(pdf, "classify_blocks", return_value=classes),
         ):
             result = pdf.build_translation_page_components(1, blocks)
-            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000, batch_scope="document")
+            batches = pdf.build_translation_batches(list(enumerate([blocks], 1)), max_chars=7000)
 
         skip_component = next(
             component for component in result.components if component.source_ids == ["p001b0001"]
@@ -1999,46 +1928,6 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertEqual(skip_component.component_kind, pdf.ownership.COMPONENT_KIND_SKIP)
         self.assertEqual(result.translatable_ids, ["p001b0002"])
         self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [["p001b0002"]])
-
-    def test_build_batches_keeps_reference_continuation_pages_untranslated(self):
-        page_10 = [
-            block("p010b0012", 10, "References", x0=108, y0=597, x1=164, y1=608),
-            block(
-                "p010b0013",
-                10,
-                "[1] Jimmy Lei Ba, Jamie Ryan Kiros, and Geoffrey E Hinton. Layer normalization.",
-                x0=113,
-                y0=616,
-                x1=504,
-                y1=636,
-            ),
-        ]
-        page_11 = [
-            block(
-                "p011b0001",
-                11,
-                "machine translation. CoRR, abs/1406.1078, 2014.",
-                x0=130,
-                y0=75,
-                x1=331,
-                y1=95,
-            ),
-            block(
-                "p011b0002",
-                11,
-                "[6] Francois Chollet. Xception: Deep learning with depthwise separable convolutions.",
-                x0=113,
-                y0=118,
-                x1=504,
-                y1=138,
-            ),
-            block("p011b0003", 11, "11", x0=301, y0=743, x1=311, y1=752),
-        ]
-
-        batches = pdf.build_translation_batches(list(zip([10, 11], [page_10, page_11])), max_chars=7000, batch_scope="document")
-
-        sent_ids = [item["id"] for batch in batches for item in batch.items]
-        self.assertEqual(sent_ids, [])
 
     def test_unknown_nontrivial_block_is_preserved_and_reported_as_image_clip(self):
         blocks = [
@@ -2755,128 +2644,60 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertFalse(classify.source_requires_chinese_translation("https://oreilly.com/about/contact.html"))
         self.assertFalse(classify.source_requires_chinese_translation("NVIDIA Blackwell “Dual-Die” GPU"))
 
-    def test_translation_quality_allows_author_list_original_selectable_text(self):
-        blocks = [
-            block(
+    def test_translation_quality_allows_non_prose_metadata_original_selectable_text(self):
+        cases = [
+            (
+                "author_list",
                 "p001b0002",
-                1,
                 "Timo Schick Jane Dwivedi-Yu Roberto Dessì Roberta Raileanu Maria Lomeli Eric Hambro",
-                x0=113.978,
-                y0=179.887,
-                x1=498.524,
-                y1=205.709,
-            )
-        ]
-        plan = render_plan.PageRenderPlan(page_num=1)
-        plan.items.append(
-            render_plan.RenderItem(
-                "original_selectable_text",
-                ["p001b0002"],
                 (113.978, 179.887, 498.524, 205.709),
-                text=blocks[0]["text"],
-                font_size=layout.BODY_FONT_SIZE,
-                style_name="body",
-                fallback_reason="untranslated_fallback_original",
-            )
-        )
-        plan.coverage.append(render_plan.CoverageSource("p001b0002", "body"))
-
-        self.assertEqual(pdf.validate_plan_translation_quality(1, blocks, {}, plan), [])
-
-    def test_multiline_author_list_metadata_does_not_require_chinese_translation(self):
-        block_text = (
-            "Timo Schick Jane Dwivedi-Yu Roberto Dessì † Roberta Raileanu\n"
-            "Maria Lomeli Eric Hambro Luke Zettlemoyer Nicola Cancedda Thomas Scialom"
-        )
-        blocks = [
-            block(
+                {},
+            ),
+            (
+                "multiline_author_list",
                 "p001b0002",
-                1,
-                block_text,
-                x0=113.978,
-                y0=179.887,
-                x1=498.524,
-                y1=205.709,
-            )
-        ]
-        plan = render_plan.PageRenderPlan(page_num=1)
-        plan.items.append(
-            render_plan.RenderItem(
-                "original_selectable_text",
-                ["p001b0002"],
+                "Timo Schick Jane Dwivedi-Yu Roberto Dessì † Roberta Raileanu\n"
+                "Maria Lomeli Eric Hambro Luke Zettlemoyer Nicola Cancedda Thomas Scialom",
                 (113.978, 179.887, 498.524, 205.709),
-                text=block_text,
-                font_size=layout.BODY_FONT_SIZE,
-                style_name="body",
-                fallback_reason="untranslated_fallback_original",
-            )
-        )
-        plan.coverage.append(render_plan.CoverageSource("p001b0002", "body"))
-
-        self.assertFalse(classify.source_requires_chinese_translation(block_text))
-        self.assertEqual(pdf.validate_plan_translation_quality(1, blocks, {"p001b0002": block_text}, plan), [])
-
-    def test_translation_quality_allows_url_original_selectable_text(self):
-        blocks = [
-            block(
+                None,
+            ),
+            (
+                "url",
                 "p001b0004",
-                1,
                 "https://qwenlm.github.io/blog/qwen3/ https://github.com/QwenLM/Qwen3",
-                x0=90.0,
-                y0=150.0,
-                x1=520.0,
-                y1=170.0,
-            )
-        ]
-        plan = render_plan.PageRenderPlan(page_num=1)
-        plan.items.append(
-            render_plan.RenderItem(
-                "original_selectable_text",
-                ["p001b0004"],
                 (90.0, 150.0, 520.0, 170.0),
-                text=blocks[0]["text"],
-                font_size=layout.BODY_FONT_SIZE,
-                style_name="body",
-                fallback_reason="untranslated_fallback_original",
-            )
-        )
-        plan.coverage.append(render_plan.CoverageSource("p001b0004", "body"))
-
-        self.assertEqual(pdf.validate_plan_translation_quality(1, blocks, {}, plan), [])
-
-    def test_translation_quality_allows_multiline_url_original_selectable_text(self):
-        block_text = (
-            "https://huggingface.co/Qwen\n"
-            "https://modelscope.cn/organization/qwen\n"
-            "https://github.com/QwenLM/Qwen3"
-        )
-        blocks = [
-            block(
+                {},
+            ),
+            (
+                "multiline_url",
                 "p001b0004",
-                1,
-                block_text,
-                x0=90.0,
-                y0=150.0,
-                x1=520.0,
-                y1=190.0,
-            )
-        ]
-        plan = render_plan.PageRenderPlan(page_num=1)
-        plan.items.append(
-            render_plan.RenderItem(
-                "original_selectable_text",
-                ["p001b0004"],
+                "https://huggingface.co/Qwen\nhttps://modelscope.cn/organization/qwen\nhttps://github.com/QwenLM/Qwen3",
                 (90.0, 150.0, 520.0, 190.0),
-                text=block_text,
-                font_size=layout.BODY_FONT_SIZE,
-                style_name="body",
-                fallback_reason="untranslated_fallback_original",
-            )
-        )
-        plan.coverage.append(render_plan.CoverageSource("p001b0004", "body"))
-
-        self.assertEqual(pdf.validate_plan_translation_quality(1, blocks, {}, plan), [])
-        self.assertFalse(classify.source_requires_chinese_translation(block_text))
+                {},
+            ),
+        ]
+        for label, block_id, text, bbox, translations in cases:
+            with self.subTest(case=label):
+                x0, y0, x1, y1 = bbox
+                blocks = [block(block_id, 1, text, x0=x0, y0=y0, x1=x1, y1=y1)]
+                plan = render_plan.PageRenderPlan(
+                    page_num=1,
+                    items=[
+                        render_plan.RenderItem(
+                            "original_selectable_text",
+                            [block_id],
+                            bbox,
+                            text=text,
+                            font_size=layout.BODY_FONT_SIZE,
+                            style_name="body",
+                            fallback_reason="untranslated_fallback_original",
+                        )
+                    ],
+                    coverage=[render_plan.CoverageSource(block_id, "body")],
+                )
+                self.assertFalse(classify.source_requires_chinese_translation(text))
+                resolved = {block_id: text} if translations is None else translations
+                self.assertEqual(pdf.validate_plan_translation_quality(1, blocks, resolved, plan), [])
 
     def test_yaml_config_block_is_preserved_as_image(self):
         blocks = [
@@ -3164,24 +2985,6 @@ class GlobalStyleTests(unittest.TestCase):
 
         self.assertTrue(any("style hierarchy" in error for error in errors), errors)
 
-    def test_style_policy_uses_ledger_classification_for_expected_style(self):
-        plan = render_plan.PageRenderPlan(page_num=1)
-        plan.items.append(
-            render_plan.RenderItem(
-                "translated_text",
-                ["p001b0001"],
-                (72.0, 96.0, 420.0, 116.0),
-                text="1. 引言",
-                font_size=layout.DOCUMENT_STYLES["body"].font_size,
-                style_name="body",
-            )
-        )
-        plan.coverage.append(render_plan.CoverageSource("p001b0001", "heading"))
-
-        errors = layout.validate_plan_style_policy(plan)
-
-        self.assertTrue(any("expected heading/subheading" in error for error in errors), errors)
-
     def test_style_policy_allows_heading_classification_with_subheading_style(self):
         plan = render_plan.PageRenderPlan(page_num=1)
         plan.items.append(
@@ -3286,146 +3089,6 @@ class GlobalStyleTests(unittest.TestCase):
         self.assertEqual(items["p001b0002"].style_name, "heading")
         self.assertEqual(items["p001b0003"].style_name, "body")
         self.assertEqual(items["p001b0003"].font_size, layout.DOCUMENT_STYLES["body"].font_size)
-
-    def test_raster_draw_block_clears_original_bbox_when_render_box_moves(self):
-        img = Image.new("RGBA", (180, 140), (255, 255, 255, 255))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle((20, 80, 120, 112), fill=(0, 0, 0, 255))
-        source_block = block(
-            "p001b0001",
-            1,
-            "This source line moved upward after layout expansion.",
-            x0=20,
-            y0=80,
-            x1=120,
-            y1=112,
-        )
-
-        pdf.draw_block(
-            img,
-            source_block,
-            "译文",
-            dpi=72,
-            protected_boxes=[],
-            render_box=(20, 20, 120, 52),
-        )
-
-        self.assertEqual(img.getpixel((30, 100))[:3], (255, 255, 255))
-
-    def test_raster_draw_block_clears_source_bbox_even_when_protected_box_clips_it(self):
-        img = Image.new("RGBA", (180, 140), (255, 255, 255, 255))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle((20, 80, 120, 112), fill=(0, 0, 0, 255))
-        source_block = block(
-            "p001b0001",
-            1,
-            "This source line was clipped around a protected diagram label.",
-            x0=20,
-            y0=80,
-            x1=120,
-            y1=112,
-        )
-
-        pdf.draw_block(
-            img,
-            source_block,
-            "译文",
-            dpi=72,
-            protected_boxes=[(90, 88, 170, 100)],
-            render_box=(20, 20, 120, 52),
-        )
-
-        self.assertEqual(img.getpixel((30, 106))[:3], (255, 255, 255))
-
-    def test_raster_protected_boxes_use_visual_group_for_diagram_formula_label(self):
-        blocks = [
-            block(
-                "p001b0001",
-                1,
-                "Many applications in natural language processing rely on adapting one large-scale model.",
-                x0=108.0,
-                y0=514.9,
-                x1=379.2,
-                y1=622.5,
-            ),
-            block("p001b0002", 1, "f(x)", x0=571.4, y0=518.6, x1=583.0, y1=534.9),
-            block("p001b0003", 1, "h", x0=416.5, y0=515.3, x1=421.1, y1=525.3),
-            block("p001b0004", 1, "𝐴 = 𝒩(0, 𝜎 2 )", x0=456.9, y0=592.9, x1=495.9, y1=600.7),
-        ]
-        body_box = region_rules.block_to_px_box(blocks[0], 200, 1700, 2200, pad=2)
-
-        plan, _ = pdf.build_raster_page_plan(1, blocks, {}, 200, (1700, 2200), (612, 792))
-        protected_boxes = plan.protected_boxes
-
-        self.assertEqual(layout.avoid_protected_boxes(body_box, protected_boxes), body_box)
-
-    def test_raster_draw_block_does_not_rotate_long_reference_column(self):
-        img = Image.new("RGBA", (260, 520), (255, 255, 255, 255))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle((20, 20, 120, 500), fill=(0, 0, 0, 255))
-        source_text = (
-            "R. Collobert, J. Weston, L. Bottou, M. Karlen,\n"
-            "K. Kavukcuoglu, and P. P. Kuksa, Natural language processing almost from scratch."
-        )
-        source_block = block(
-            "p100b0018",
-            100,
-            source_text,
-            x0=20,
-            y0=20,
-            x1=120,
-            y1=500,
-        )
-
-        pdf.draw_block(
-            img,
-            source_block,
-            "R. Collobert、J. Weston、L. Bottou、M. Karlen 和 K. Kavukcuoglu，自然语言处理。",
-            dpi=72,
-            protected_boxes=[],
-            render_box=(20, 20, 120, 500),
-        )
-
-        text_pixels = sum(
-            1 for pixel in img.crop((20, 20, 120, 500)).getdata() if pixel[:3] != (255, 255, 255)
-        )
-        self.assertEqual(img.getpixel((130, 250))[:3], (255, 255, 255))
-        self.assertFalse(layout.raster_text_should_render_vertical(source_text, (20, 20, 120, 500)))
-        self.assertGreater(text_pixels, 0)
-
-    def test_raster_draw_block_uses_light_text_on_dark_background(self):
-        img = Image.new("RGBA", (220, 90), (0, 0, 0, 255))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle((20, 20, 180, 44), fill=(0, 0, 0, 255))
-        source_block = block(
-            "p001b0003",
-            1,
-            "REVIEW ARTICLE",
-            x0=20,
-            y0=20,
-            x1=180,
-            y1=44,
-        )
-
-        pdf.draw_block(
-            img,
-            source_block,
-            "综述文章",
-            dpi=72,
-            protected_boxes=[],
-            render_box=(20, 20, 180, 44),
-        )
-
-        dark_text_pixels = 0
-        light_text_pixels = 0
-        for r, g, b, _a in img.crop((20, 20, 180, 44)).getdata():
-            if 20 < r < 80 and 20 < g < 80 and 20 < b < 80:
-                dark_text_pixels += 1
-            if r > 180 and g > 180 and b > 180:
-                light_text_pixels += 1
-
-        self.assertGreater(light_text_pixels, 0)
-        self.assertGreater(light_text_pixels, dark_text_pixels)
 
     def test_style_fit_allows_sub_point_floating_roundoff_at_boundary(self):
         style = layout.TextStyle(
@@ -3739,17 +3402,6 @@ class BodyFlowLayoutTests(unittest.TestCase):
         )
         self.assertEqual(render_plan.validate_plan_layout(plan, page_size=(612.0, 792.0)), [])
         self.assertEqual({entry.render_kind for entry in plan.ledger}, {"original_image_clip"})
-
-        analysis = pdf.build_translation_page_components(
-            130, blocks, page_size=(612, 792), bbox_lines=bbox_lines,
-        )
-        raster, initial_errors = pdf.build_raster_page_plan(
-            130, blocks, translations, 72, (612, 792), (612, 792), source_analysis=analysis,
-        )
-        _, errors = pdf.validate_raster_page_plan(raster, blocks, initial_errors, translations)
-        self.assertEqual(errors, [])
-        self.assertEqual({item.kind for item in raster.items}, {"original_image_clip"})
-        self.assertEqual({entry.block_id for entry in raster.ledger}, {b["id"] for b in blocks})
 
     def test_code_comment_clip_keeps_owned_source_bbox_after_pixel_trim(self):
         blocks = [
@@ -4503,36 +4155,6 @@ class RenderPlanSerializationTests(unittest.TestCase):
         self.assertEqual(len(plan_json["ownership_ledger"]), 2)
         self.assertEqual(plan_json["ownership_validation"], {"ok": True, "issues": []})
 
-    def test_serialized_visual_fallback_reason_is_kept_on_item_and_ledger(self):
-        blocks = [
-            block(
-                "p043b0001",
-                43,
-                "Fig. 3. Protected visual content that must remain an image clip.",
-                x0=96,
-                y0=145,
-                x1=430,
-                y1=230,
-                preserve_image=True,
-            )
-        ]
-        plan = pdf.build_page_render_plan(43, blocks, {}, page_size=(612, 792), bbox_lines=None)
-
-        plan_json = render_plan.render_plan_to_json(plan)
-        image_items = [
-            item
-            for item in plan_json["render_items"]
-            if item["kind"] == "original_image_clip" and "p043b0001" in item["source_ids"]
-        ]
-        ledger_entries = [
-            entry for entry in plan_json["coverage_ledger"] if entry["block_id"] == "p043b0001"
-        ]
-
-        self.assertEqual(len(image_items), 1)
-        self.assertEqual(image_items[0]["fallback_reason"], "visual_region")
-        self.assertEqual(len(ledger_entries), 1)
-        self.assertEqual(ledger_entries[0]["fallback_reason"], "visual_region")
-
     def test_render_plan_json_dumps_is_deterministic_for_same_plan_content(self):
         plan = self.sample_plan()
         first = render_plan.render_plan_json_dumps(
@@ -4727,46 +4349,6 @@ class RenderPlanSerializationTests(unittest.TestCase):
                 self.assertTrue(checks[category], category)
             self.assertFalse((root / "out.pdf").exists())
 
-    def test_vector_pdf_rejects_and_records_style_policy_errors(self):
-        fitz = render_pdf.load_fitz()
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            source_pdf = tmp_path / "source.pdf"
-            output_pdf = tmp_path / "out.pdf"
-            plans_dir = tmp_path / "plans"
-
-            src_doc = fitz.open()
-            src_doc.new_page(width=200, height=200)
-            src_doc.save(source_pdf)
-            src_doc.close()
-
-            blocks = [block("p001b0001", 1, "1. INTRODUCTION", x0=20, y0=20, x1=180, y1=60)]
-            bad_plan = render_plan.PageRenderPlan(page_num=1)
-            bad_plan.items.append(
-                render_plan.RenderItem(
-                    "translated_text",
-                    ["p001b0001"],
-                    (20, 20, 180, 60),
-                    text="1. 引言",
-                    font_size=layout.DOCUMENT_STYLES["body"].font_size,
-                    style_name="body",
-                )
-            )
-            bad_plan.coverage.append(render_plan.CoverageSource("p001b0001", "heading"))
-            with patch.object(pdf, "_arranged_page_plan", return_value=(bad_plan, False)):
-                with self.assertRaisesRegex(RuntimeError, "expected heading/subheading"):
-                    pdf.write_vector_pdf(
-                        source_pdf,
-                        output_pdf,
-                        [(1, blocks)],
-                        {"p001b0001": "1. 引言"},
-                        72,
-                        job_paths={"plans_dir": plans_dir},
-                    )
-
-            artifact = json.loads((plans_dir / "page-001.render-plan.json").read_text(encoding="utf-8"))
-            self.assertTrue(artifact["validation_results"]["style_policy_errors"])
-
     def test_failed_vector_pdf_keeps_validation_error_when_plan_artifact_write_fails(self):
         fitz = render_pdf.load_fitz()
         with tempfile.TemporaryDirectory() as tmp:
@@ -4791,87 +4373,6 @@ class RenderPlanSerializationTests(unittest.TestCase):
                     {"p001b0001": "这是一个很长很长的译文，应该无法放入这个非常矮的文本框中。" * 8},
                     72,
                     job_paths={"plans_dir": plans_dir},
-                )
-
-
-class SourceClipRenderingTests(unittest.TestCase):
-    def test_image_clip_prefers_cached_source_page_png(self):
-        fitz = render_pdf.load_fitz()
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            source_pdf = tmp_path / "source.pdf"
-            output_pdf = tmp_path / "out.pdf"
-            pages_dir = tmp_path / "pages"
-            pages_dir.mkdir()
-
-            src_doc = fitz.open()
-            src_page = src_doc.new_page(width=100, height=100)
-            src_page.draw_rect(fitz.Rect(10, 10, 40, 40), color=None, fill=(1, 0, 0))
-            src_doc.save(source_pdf)
-            src_doc.close()
-
-            image = Image.new("RGB", (100, 100), "white")
-            draw = ImageDraw.Draw(image)
-            draw.rectangle((10, 10, 40, 40), fill="black")
-            image.save(pages_dir / "page-001.png")
-
-            blocks = [
-                block(
-                    "p001b0001",
-                    1,
-                    "Fig. 1. Cached source clip.",
-                    x0=10,
-                    y0=10,
-                    x1=40,
-                    y1=40,
-                    preserve_image=True,
-                )
-            ]
-            pdf.write_vector_pdf(
-                source_pdf,
-                output_pdf,
-                [(1, blocks)],
-                {},
-                72,
-                job_paths={"pages_dir": pages_dir},
-            )
-
-            out_doc = fitz.open(output_pdf)
-            pix = out_doc[0].get_pixmap(alpha=False)
-            rendered = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            out_doc.close()
-
-            self.assertLess(sum(rendered.getpixel((20, 20))), 40)
-
-    def test_overflowing_translated_text_fails_text_fit_instead_of_shrinking_or_image_fallback(self):
-        fitz = render_pdf.load_fitz()
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            source_pdf = tmp_path / "source.pdf"
-            output_pdf = tmp_path / "out.pdf"
-            pages_dir = tmp_path / "pages"
-            pages_dir.mkdir()
-
-            src_doc = fitz.open()
-            src_page = src_doc.new_page(width=100, height=100)
-            src_page.draw_rect(fitz.Rect(10, 10, 40, 20), color=None, fill=(1, 0, 0))
-            src_doc.save(source_pdf)
-            src_doc.close()
-
-            image = Image.new("RGB", (100, 100), "white")
-            draw = ImageDraw.Draw(image)
-            draw.rectangle((10, 10, 40, 20), fill="blue")
-            image.save(pages_dir / "page-001.png")
-
-            blocks = [block("p001b0001", 1, "A short source line.", x0=10, y0=10, x1=40, y1=20)]
-            with self.assertRaisesRegex(RuntimeError, "needs .* height"):
-                pdf.write_vector_pdf(
-                    source_pdf,
-                    output_pdf,
-                    [(1, blocks)],
-                    {"p001b0001": "这是一个很长很长的译文，应该无法放入这个非常矮的文本框中。" * 8},
-                    72,
-                    job_paths={"pages_dir": pages_dir},
                 )
 
 

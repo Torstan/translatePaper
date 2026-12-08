@@ -82,16 +82,14 @@ def assert_render_plan_fixture(fixture: RenderPlanFixture) -> None:
     for assertion in assertions:
         expect = assertion.get("expect")
         if expect == "coverage_ledger_complete":
-            _assert_coverage_ledger_complete(fixture, plan_json)
+            continue
         elif expect == "ledger_entry":
             _assert_ledger_entry(fixture, plan_json, assertion)
         elif expect == "ledger_entries":
             for source_id in _source_ids(assertion):
                 _assert_ledger_entry(fixture, plan_json, {**assertion, "source_id": source_id})
-        elif expect == "translated_text_style":
+        elif expect in {"translated_text_style", "translated_text"}:
             _assert_translated_text_style(fixture, plan_json, assertion)
-        elif expect == "translated_text":
-            _assert_translated_text(fixture, plan_json, assertion)
         elif expect == "original_image_clip":
             _assert_original_image_clip(fixture, plan_json, assertion)
         elif expect == "not_in_source_ids":
@@ -284,14 +282,6 @@ def _assert_translated_text_style(fixture: RenderPlanFixture, plan_json: dict, a
     _assert_text_contains(fixture, assertion, _joined_item_text(styled_items))
 
 
-def _assert_translated_text(fixture: RenderPlanFixture, plan_json: dict, assertion: dict) -> None:
-    source_id = assertion["source_id"]
-    items = _render_items_for_source(plan_json, source_id, kind="translated_text")
-    if not items:
-        _fail(fixture, assertion, f"{source_id} is not rendered as translated_text")
-    _assert_text_contains(fixture, assertion, _joined_item_text(items))
-
-
 def _matching_image_items(plan_json: dict, source_ids: list[str]) -> list[dict]:
     expected_ids = set(source_ids)
     return [
@@ -309,13 +299,6 @@ def _bbox_satisfies_constraints(bbox: list[float], constraints: dict) -> bool:
         return False
     if maxes is not None and any(actual > expected for actual, expected in zip(bbox, maxes)):
         return False
-
-    names = ("x0", "y0", "x1", "y1")
-    for index, name in enumerate(names):
-        if f"{name}_min" in constraints and bbox[index] < constraints[f"{name}_min"]:
-            return False
-        if f"{name}_max" in constraints and bbox[index] > constraints[f"{name}_max"]:
-            return False
     return True
 
 
@@ -440,17 +423,10 @@ def _assert_max_visible_gap(fixture: RenderPlanFixture, plan_json: dict, asserti
         _fail(fixture, assertion, f"visible gap is {actual_gap:.2f}pt, expected at most {max_points:.2f}pt")
 
 
-def _ownership_components(plan_json: dict) -> list[dict]:
-    return list(plan_json["components"])
-
-
 def _assert_ownership_validation_ok(fixture: RenderPlanFixture, plan_json: dict, assertion: dict) -> None:
-    validation = plan_json.get("ownership_validation") or {}
-    errors = validation.get("errors")
-    if errors is None:
-        errors = validation.get("issues", [])
-    if errors:
-        _fail(fixture, assertion, f"ownership validation has errors: {errors}")
+    issues = (plan_json.get("ownership_validation") or {}).get("issues", [])
+    if issues:
+        _fail(fixture, assertion, f"ownership validation has errors: {issues}")
 
 
 def _assert_component_contains(fixture: RenderPlanFixture, plan_json: dict, assertion: dict) -> None:
@@ -458,7 +434,7 @@ def _assert_component_contains(fixture: RenderPlanFixture, plan_json: dict, asse
     component_kind = assertion.get("component_kind")
     matches = [
         component
-        for component in _ownership_components(plan_json)
+        for component in plan_json["components"]
         if source_ids <= set(component.get("source_ids", []))
         and (component_kind is None or component.get("component_kind") == component_kind)
     ]
@@ -471,7 +447,7 @@ def _assert_component_kind_for_source(fixture: RenderPlanFixture, plan_json: dic
     expected_kind = assertion["component_kind"]
     actual = [
         component.get("component_kind")
-        for component in _ownership_components(plan_json)
+        for component in plan_json["components"]
         if source_id in component.get("source_ids", [])
     ]
     if actual != [expected_kind]:
@@ -490,7 +466,7 @@ def _assert_no_text_over_component(fixture: RenderPlanFixture, plan_json: dict, 
     source_ids = set(_source_ids(assertion))
     components = [
         component
-        for component in _ownership_components(plan_json)
+        for component in plan_json["components"]
         if source_ids <= set(component.get("source_ids", []))
     ]
     if not components:

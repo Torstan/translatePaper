@@ -3,7 +3,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +20,7 @@ class ReferenceContinuationBatchTests(unittest.TestCase):
         return {"id": source_id, "text": text, "xMin": x0, "yMin": y0, "xMax": x1, "yMax": y1}
 
     def assert_batch_ids(self, pages, expected):
-        batches = pipeline.build_translation_batches(pages, max_chars=7000, batch_scope="page")
+        batches = pipeline.build_translation_batches(pages, max_chars=7000)
         self.assertEqual([item["id"] for batch in batches for item in batch.items], expected)
 
     def test_build_page_batches_keeps_references_untranslated_across_pages(self):
@@ -197,7 +196,7 @@ class TranslationBatchTests(unittest.TestCase):
                     pipeline.translate_boundary_sentence_repairs([candidate], {}, job, model="test")
             self.assertEqual(command.call_count, 3)
 
-    def test_both_clis_draw_selected_pages_with_repaired_text_in_either_render_mode(self):
+    def test_both_clis_draw_selected_pages_with_repaired_text(self):
         pages = [[{"id": f"p{page:03d}b0001", "page": page, "block_index": 1,
                    "text": text, "xMin": 130, "yMin": y, "xMax": 486, "yMax": y + 40}]
                  for page, text, y in [(1, "The history appears sequential to each process, and", 590),
@@ -205,8 +204,8 @@ class TranslationBatchTests(unittest.TestCase):
         raw = {"p001b0001": "未修复的句子，并且", "p002b0001": "的操作。的操作。后续句子。"}
         expected = {"p001b0001": "完整句子。", "p002b0001": "的操作。后续句子。"}
         pages.append([])
-        for entry, mode in product((serial, parallel), ("vector", "raster")):
-            with self.subTest(entry=entry.__name__, mode=mode), tempfile.TemporaryDirectory() as tmp:
+        for entry in (serial, parallel):
+            with self.subTest(entry=entry.__name__), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 source = root / "input.pdf"
                 with pipeline.load_fitz().open() as doc:
@@ -215,7 +214,6 @@ class TranslationBatchTests(unittest.TestCase):
                     doc.save(source)
                 job = root / "jobs" / "input"
                 (job / "pages").mkdir(parents=True)
-                (job / "translated_pages").mkdir()
                 (job / "source_pages.json").write_text(json.dumps(pages))
                 (job / "source_cache_key.txt").write_text(pipeline.source_cache_key(source, 72, 1, 2, False))
                 with Image.new("RGB", (623, 801), "white") as image:
@@ -230,8 +228,7 @@ class TranslationBatchTests(unittest.TestCase):
                     }]}))
                     return subprocess.CompletedProcess(cmd, 0, "", "")
 
-                args = ["--work-dir", str(root), "--dpi", "72", "--render-mode", mode, "--page-end", "2",
-                        "--model", "test"]
+                args = ["--work-dir", str(root), "--dpi", "72", "--page-end", "2", "--model", "test"]
                 if entry is serial:
                     args += ["--pdf", str(source), "--pdf-output", str(root / "output.pdf")]
                 else:
@@ -249,7 +246,7 @@ class TranslationBatchTests(unittest.TestCase):
                 command.assert_called_once()
                 if entry is parallel:
                     qa.assert_called_once()
-                    self.assertEqual(qa.call_args.args[1], expected)
+                    self.assertEqual(qa.call_args.kwargs["render_result"].translations, expected)
                 else:
                     qa.assert_not_called()
                 plans = sorted((job / "plans").glob("*.render-plan.json"))
@@ -257,7 +254,6 @@ class TranslationBatchTests(unittest.TestCase):
                 self.assertEqual(raw["p002b0001"], "的操作。的操作。后续句子。")
                 for path, text in zip(plans, expected.values(), strict=True):
                     plan = pipeline.render_plan.load_render_plan_artifact(path)
-                    self.assertEqual(plan.coordinate_space, "pixels" if mode == "raster" else "points")
                     self.assertEqual([item.text for item in plan.items if item.kind == "translated_text"], [text])
 
     def test_default_translation_batches_reuse_cache_across_worker_counts(self):

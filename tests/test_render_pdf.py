@@ -246,7 +246,7 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
             fitz.Rect(10, 10, 40, 18),
             "这是一个很长很长的译文，不能通过缩小字号塞进框里。",
             layout.DOCUMENT_STYLES["body"].font_size,
-            layout.VECTOR_BODY_COLOR,
+            render_plan.VECTOR_BODY_COLOR,
             line_height_factor=layout.DOCUMENT_STYLES["body"].line_height_factor,
         )
         doc.close()
@@ -273,7 +273,7 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
                 fitz.Rect(10, 10, 110, 70),
                 "第一段。\n第二段。",
                 layout.DOCUMENT_STYLES["body"].font_size,
-                layout.VECTOR_BODY_COLOR,
+                render_plan.VECTOR_BODY_COLOR,
                 line_height_factor=layout.DOCUMENT_STYLES["body"].line_height_factor,
                 paragraph_spacing=layout.DOCUMENT_STYLES["body"].paragraph_spacing,
                 min_line_height_factor=layout.DOCUMENT_STYLES["body"].min_line_height_factor,
@@ -337,65 +337,6 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
 
             out_doc.close()
             src_doc.close()
-
-    def test_draw_block_uses_expanded_raster_line_height(self):
-        class FakeRasterFont:
-            def getmetrics(self):
-                return 10, 10
-
-        class FakeTextDraw:
-            def __init__(self):
-                self.calls = []
-
-            def text(self, xy, text, font=None, fill=None):
-                self.calls.append((xy, text))
-
-        text_draw = FakeTextDraw()
-        image = Image.new("RGBA", (220, 140), "white")
-        block = {
-            "id": "p001b0001",
-            "page": 1,
-            "text": "source line",
-            "xMin": 10.0,
-            "yMin": 10.0,
-            "xMax": 190.0,
-            "yMax": 110.0,
-        }
-
-        with (
-            patch.object(pdf, "fit_font_and_lines", return_value=(12, ["第一行", "第二行", "第三行"])),
-            patch.object(pdf, "raster_image_font", return_value=FakeRasterFont()),
-            patch.object(pdf.ImageDraw, "Draw", return_value=text_draw),
-        ):
-            pdf.draw_block(image, block, "ignored", dpi=72, render_box=(10, 10, 190, 110))
-
-        self.assertEqual([xy[1] for xy, _text in text_draw.calls], [2, 32, 62])
-
-    def test_raster_assembly_preserves_page_order_size_without_external_commands(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            paths = [root / "source-005.png", root / "source-009.png"]
-            for path, color in zip(paths, [(240, 0, 0), (0, 0, 240)]):
-                Image.new("RGB", (120, 160), color).save(path)
-            output = root / "out.pdf"
-            with patch("subprocess.run", side_effect=AssertionError("external command invoked")):
-                render_pdf.write_raster_pdf(output, paths, (120.0, 160.0))
-            with render_pdf.load_fitz().open(output) as doc:
-                self.assertEqual(doc.page_count, 2)
-                for page, expected in zip(doc, [(240, 0, 0), (0, 0, 240)]):
-                    self.assertEqual((page.rect.width, page.rect.height), (120, 160))
-                    self.assertEqual(page.get_pixmap().pixel(60, 80)[:3], expected)
-
-    def test_raster_assembly_missing_image_does_not_replace_existing_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            image = root / "page.png"
-            Image.new("RGB", (10, 10), "red").save(image)
-            output = root / "out.pdf"
-            output.write_bytes(b"previous accepted PDF")
-            with self.assertRaises(FileNotFoundError):
-                render_pdf.write_raster_pdf(output, [image, root / "missing.png"], (10, 10))
-            self.assertEqual(output.read_bytes(), b"previous accepted PDF")
 
 
 if __name__ == "__main__":

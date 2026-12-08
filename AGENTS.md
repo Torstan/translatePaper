@@ -49,10 +49,10 @@ The following boundaries apply to both entry points.
   text overlap, style, and fit before drawing. Recompute final diagnostics
   instead of trusting an earlier snapshot. Structural errors block drawing
   regardless of optional QA settings; warnings keep their own severity.
-- PDF drawing consumes the checked plan without inventing new content,
-  fallbacks, or geometry. Reports identify the plan or actual PDF they check;
-  raster output must not be described as validated by vector-only checks. Keep
-  any existing plan-free source-image copying explicit until it is planned.
+- PDF drawing consumes the checked vector plan without inventing new content,
+  fallbacks, or geometry. Native source images are planned before layout;
+  drawing does not copy images outside the plan, and reports identify the plan
+  or actual PDF they check.
 - Ordinary callers use the complete document entry; internal orchestration
   uses complete translation and final-plan operations rather than sequencing
   their internal stages. Reuse existing modules and records; add files, stage
@@ -82,8 +82,9 @@ The following boundaries apply to both entry points.
 - Every bug fix should add or update a focused test unless the change is purely
   documentation or the existing test already fails for the reported problem.
 - Prefer fixture-based tests for rendering defects. They should encode the page
-  data, translations, expected render-plan assertions, and expected visual-QA
-  assertions needed to reproduce the issue.
+  data, translations, and expected render-plan assertions needed to reproduce
+  the issue; `tests/test_pdf_render_fixtures.py` also runs visual-QA checks
+  directly against the tracked golden plans.
 - Tests should verify intent, not only implementation details. A future change
   that reintroduces overlap, clipping, style drift, missing coverage, or dropped
   content should fail clearly.
@@ -102,8 +103,8 @@ PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache \
   python3.12 -m py_compile *.py tests/*.py
 ```
 
-The local Wait-Free cache suite skips when its source files are absent. The
-seven tracked fixture pages run independently of that cache.
+The seven tracked fixture pages run offline without Codex calls or external
+local caches.
 
 For rendering or visual-QA changes, run at least one deterministic sample or
 fixture path that writes render plans and visual-QA reports. Inspect the report

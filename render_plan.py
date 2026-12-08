@@ -59,10 +59,6 @@ class RenderItem:
     layout_role: Literal["normal", "body_flow", "source_paragraph", "callout", "mixed_visual_body",
                          "embedded_heading", "title_metadata", "journal_footer"] = "normal"
     font_policy: Literal["document", "source_adapted", "compact_body_flow", "dense_visual_row"] = "document"
-    raster_lines: list[str] = field(default_factory=list)
-    raster_vertical: bool = False
-    # Pixel region to erase before drawing this text; mixed blocks erase only their text component.
-    raster_source_bbox: tuple[int, int, int, int] | None = None
     # None: existing visual clip; 0: explicit PDF page crop; positive: native image resource.
     source_image_xref: int | None = None
     text_spans: list[TextSpan] = field(default_factory=list)
@@ -100,8 +96,6 @@ class PageRenderPlan:
     ownership_validation: ownership.OwnershipValidationResult = field(default_factory=ownership.OwnershipValidationResult)
     page_size: tuple[float, float] | None = None
     output_page_num: int | None = None
-    coordinate_space: Literal["points", "pixels"] = "points"
-    raster_size: tuple[int, int] | None = None
 
     @property
     def protected_boxes(self) -> list[tuple[float, float, float, float]]:
@@ -181,11 +175,6 @@ def render_item_to_json(item: RenderItem) -> dict:
     if item.text_spans:
         data["text_spans"] = [{"source_id": span.source_id, "start": span.start, "end": span.end,
                                "component_id": span.component_id} for span in item.text_spans]
-    if item.raster_lines:
-        data["raster_lines"] = list(item.raster_lines)
-        data["raster_vertical"] = item.raster_vertical
-    if item.raster_source_bbox is not None:
-        data["raster_source_bbox"] = bbox_to_json(item.raster_source_bbox)
     if item.source_image_xref is not None:
         data["source_image_xref"] = item.source_image_xref
     return data
@@ -209,9 +198,7 @@ def coverage_entry_to_json(entry: CoverageEntry) -> dict:
 def _stable_json_value(value):
     if isinstance(value, Mapping):
         return {str(key): _stable_json_value(value[key]) for key in sorted(value, key=str)}
-    if isinstance(value, tuple):
-        return [_stable_json_value(item) for item in value]
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_stable_json_value(item) for item in value]
     return value
 
@@ -221,8 +208,6 @@ def render_plan_to_json(plan: PageRenderPlan, validation_results: dict | list | 
         "page_num": int(plan.page_num),
         "page_size": None if plan.page_size is None else [float(value) for value in plan.page_size],
         "output_page_num": plan.output_page_num,
-        "coordinate_space": plan.coordinate_space,
-        "raster_size": None if plan.raster_size is None else list(plan.raster_size),
         "render_items": [render_item_to_json(item) for item in plan.items],
         "coverage_ledger": [coverage_entry_to_json(entry) for entry in plan.ledger],
         "components": ownership.components_to_json(plan.components),
@@ -275,7 +260,7 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
     for index, item in enumerate(plan["render_items"]):
         field = f"render_items[{index}]"
         require(isinstance(item, dict), field)
-        require(item.get("kind") in {"translated_text", "original_selectable_text", "original_image_clip"}, field + ".kind")
+        require(item.get("kind") in (TEXT_RENDER_KINDS | {"original_image_clip"}), field + ".kind")
         require(isinstance(item.get("source_ids"), list)
                 and all(isinstance(v, str) for v in item["source_ids"]), field + ".source_ids")
         box(item.get("bbox"), field + ".bbox")
@@ -296,11 +281,6 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
         require(xref is None or (type(xref) is int and xref >= 0
                                 and item["kind"] == "original_image_clip"), field + ".source_image_xref")
         require(numbers(item.get("color", [0, 0, 0]), 3), field + ".color")
-        require(isinstance(item.get("raster_lines", []), list)
-                and all(isinstance(line, str) for line in item.get("raster_lines", [])), field + ".raster_lines")
-        require(type(item.get("raster_vertical", False)) is bool, field + ".raster_vertical")
-        if item.get("raster_source_bbox") is not None:
-            box(item["raster_source_bbox"], field + ".raster_source_bbox")
     for name in ("coverage_ledger", "protected_regions", "components"):
         records = plan.get(name, [])
         require(isinstance(records, list) and all(isinstance(v, dict) for v in records), name)
@@ -332,13 +312,9 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
         require(numbers(plan["page_size"], 2) and min(plan["page_size"]) > 0, "page_size")
     if plan.get("output_page_num") is not None:
         require(type(plan["output_page_num"]) is int and plan["output_page_num"] > 0, "output_page_num")
-    coordinate_space = plan.get("coordinate_space", "points")
-    require(isinstance(coordinate_space, str) and coordinate_space in {"points", "pixels"}, "coordinate_space")
-    if plan.get("raster_size") is not None:
-        require(numbers(plan["raster_size"], 2) and min(plan["raster_size"]) > 0, "raster_size")
     validation = plan.get("ownership_validation", {})
     require(isinstance(validation, dict), "ownership_validation")
-    issues = validation.get("issues", validation.get("errors", []))
+    issues = validation.get("issues", [])
     require(isinstance(issues, list), "ownership_validation.issues")
     for issue in issues:
         require(isinstance(issue, dict), "ownership issue")
@@ -350,7 +326,7 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
     items = []
     for value in plan["render_items"]:
         fields = {key: value[key] for key in RenderItem.__dataclass_fields__ if key in value}
-        for name in ("bbox", "color", "raster_source_bbox"):
+        for name in ("bbox", "color"):
             if fields.get(name) is not None:
                 fields[name] = tuple(fields[name])
         fields["text_spans"] = [TextSpan(**span) for span in value.get("text_spans", [])]
@@ -380,8 +356,7 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
                 [tuple(bbox) for bbox in issue.get("bboxes", [])],
             ) for issue in issues]),
         page_size=tuple(plan["page_size"]) if plan.get("page_size") else None,
-        output_page_num=plan.get("output_page_num"), coordinate_space=plan.get("coordinate_space", "points"),
-        raster_size=tuple(plan["raster_size"]) if plan.get("raster_size") else None,
+        output_page_num=plan.get("output_page_num"),
     )
 
 
@@ -438,11 +413,6 @@ def validate_plan_coverage(
         source_box = None
         if all(key in block for key in ("xMin", "yMin", "xMax", "yMax")):
             source_box = tuple(float(block[key]) for key in ("xMin", "yMin", "xMax", "yMax"))
-            if plan.coordinate_space == "pixels" and plan.page_size and plan.raster_size:
-                scale_x = plan.raster_size[0] / plan.page_size[0]
-                scale_y = plan.raster_size[1] / plan.page_size[1]
-                source_box = (source_box[0] * scale_x, source_box[1] * scale_y,
-                              source_box[2] * scale_x, source_box[3] * scale_y)
         entries = ledger_by_id.get(block["id"], [])
         if not entries:
             errors.append(f"page {page_num} block {block['id']} has no coverage entry")
@@ -518,38 +488,50 @@ def validate_plan_ownership(plan: PageRenderPlan, blocks) -> ownership.Ownership
     return ownership.OwnershipValidationResult(source_result.issues + layer_result.issues)
 
 
-def validate_plan_layout(plan: PageRenderPlan, page_size) -> list[str]:
-    """Check page bounds and protected geometry; ownership is checked separately."""
-    errors = []
+def plan_bounds_violations(plan: PageRenderPlan, page_size, *, page_tolerance: float = 6.0):
     width, height = page_size
-    protected = [item for item in plan.items if item.kind == "original_image_clip"]
     for item in plan.items:
         x0, y0, x1, y1 = item.bbox
-        if x0 < -6.0 or y0 < -6.0 or x1 > width + 6.0 or y1 > height + 6.0:
-            errors.append(f"page {plan.page_num} item {item.source_ids} outside page bounds")
+        if x0 < -page_tolerance or y0 < -page_tolerance or x1 > width + page_tolerance or y1 > height + page_tolerance:
+            yield item
+
+
+def plan_protected_overlap_violations(plan: PageRenderPlan):
+    protected = [item for item in plan.items if item.kind == "original_image_clip"]
+    for item in plan.items:
         if item.kind not in TEXT_RENDER_KINDS:
             continue
         for protected_item in overlapping_protected_items(item, protected, plan.components):
-            errors.append(f"page {plan.page_num} text {item.source_ids} overlaps protected {protected_item.source_ids}")
+            yield item, protected_item
+
+
+def plan_text_overlap_violations(plan: PageRenderPlan):
+    text_items = [item for item in plan.items if item.kind in TEXT_RENDER_KINDS and bbox_area(item.bbox) > 0]
+    for left_idx, left in enumerate(text_items):
+        for right in text_items[left_idx + 1 :]:
+            if text_boxes_significantly_overlap(left.bbox, right.bbox):
+                yield left, right
+
+
+def validate_plan_layout(plan: PageRenderPlan, page_size) -> list[str]:
+    """Check page bounds and protected geometry; ownership is checked separately."""
+    errors = [
+        f"page {plan.page_num} item {item.source_ids} outside page bounds"
+        for item in plan_bounds_violations(plan, page_size)
+    ]
+    errors.extend(
+        f"page {plan.page_num} text {item.source_ids} overlaps protected {protected_item.source_ids}"
+        for item, protected_item in plan_protected_overlap_violations(plan)
+    )
     return errors
 
 
 def validate_plan_text_overlaps(plan: PageRenderPlan) -> list[str]:
-    errors = []
-    text_items = [
-        item
-        for item in plan.items
-        if item.kind in TEXT_RENDER_KINDS and bbox_area(item.bbox) > 0
+    return [
+        f"page {plan.page_num} text {left.source_ids or left.fallback_reason}"
+        f" overlaps text {right.source_ids or right.fallback_reason}"
+        for left, right in plan_text_overlap_violations(plan)
     ]
-    for left_idx, left in enumerate(text_items):
-        for right in text_items[left_idx + 1 :]:
-            if not text_boxes_significantly_overlap(left.bbox, right.bbox):
-                continue
-            errors.append(
-                f"page {plan.page_num} text {left.source_ids or left.fallback_reason}"
-                f" overlaps text {right.source_ids or right.fallback_reason}"
-            )
-    return errors
 
 
 def text_boxes_significantly_overlap(left, right) -> bool:

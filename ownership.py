@@ -2,7 +2,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from classify import NORMAL_TRANSLATED_CLASSES, is_trivial_keep, normalize_text
-from geometry import bbox_area, bbox_contains, bbox_overlap_area, bbox_overlap_height, bbox_overlap_width
+from geometry import bbox_area, bbox_contains, bbox_overlap_area, bbox_overlap_height, bbox_overlap_width, block_bbox
 from geometry import bbox_union as bounding_box_union
 
 COMPONENT_KIND_TRANSLATED_TEXT = "translated_text"
@@ -34,7 +34,6 @@ CONFIDENCE_LEVELS = {CONFIDENCE_DETERMINISTIC, CONFIDENCE_INFERRED, CONFIDENCE_C
 VISUAL_CLASSES = {"figure_region", "table_region", "formula_region", "code_region"}
 HEADER_FOOTER_CLASSES = {"header_footer", "journal_footer"}
 TEXT_RENDER_KINDS = {"translated_text", "original_selectable_text"}
-IMAGE_RENDER_KINDS = {"original_image_clip"}
 REASON_MIXED_VISUAL_BODY_SPLIT = "mixed_visual_body_split"
 VISUAL_CONTAINMENT_TOLERANCE = 1.5
 MIXED_SPLIT_SOURCE_BOUNDARY_TOLERANCE = 4.0
@@ -75,15 +74,6 @@ class OwnershipValidationResult:
 
 def bbox_to_json(bbox) -> list[float]:
     return [round(float(value), 3) for value in bbox]
-
-
-def block_bbox(block) -> tuple[float, float, float, float]:
-    return (
-        float(block.get("xMin", 0.0)),
-        float(block.get("yMin", 0.0)),
-        float(block.get("xMax", 0.0)),
-        float(block.get("yMax", 0.0)),
-    )
 
 
 def bbox_union(boxes) -> tuple[float, float, float, float]:
@@ -129,9 +119,8 @@ def ownership_issue_to_json(issue: OwnershipIssue) -> dict:
     }
 
 
-def ownership_validation_to_json(result: OwnershipValidationResult | list[OwnershipIssue]) -> dict:
-    issues = result.issues if isinstance(result, OwnershipValidationResult) else list(result)
-    return {"ok": not issues, "issues": [ownership_issue_to_json(issue) for issue in issues]}
+def ownership_validation_to_json(result: OwnershipValidationResult) -> dict:
+    return {"ok": not result.issues, "issues": [ownership_issue_to_json(issue) for issue in result.issues]}
 
 
 def components_to_json(components: list[PageComponent]) -> list[dict]:
@@ -153,14 +142,6 @@ def ownership_ledger_to_json(page_number: int, components: list[PageComponent]) 
         for source_id in set(component.source_ids)
     ]
     return sorted(entries, key=lambda entry: (entry["source_id"], entry["component_id"]))
-
-
-def component_by_source_id(components: list[PageComponent]) -> dict[str, PageComponent]:
-    result = {}
-    for component in components:
-        for source_id in component.source_ids:
-            result[str(source_id)] = component
-    return result
 
 
 def components_by_source_id(components: list[PageComponent]) -> dict[str, list[PageComponent]]:
@@ -545,7 +526,7 @@ def validate_render_layer_exclusivity(
     page_num = plan.page_num
     issues: list[OwnershipIssue] = []
     items = plan.items
-    image_items = [item for item in items if item.kind in IMAGE_RENDER_KINDS]
+    image_items = [item for item in items if item.kind == "original_image_clip"]
     text_items = [item for item in items if item.kind in TEXT_RENDER_KINDS]
     image_ids = {source_id for item in image_items for source_id in item.source_ids}
     text_ids = {source_id for item in text_items for source_id in item.source_ids}
@@ -585,8 +566,6 @@ def validate_render_layer_exclusivity(
             continue
         image_box = image_item.bbox
         for translated_component in translated_components:
-            if translated_component.component_id == image_component_id:
-                continue
             if not (set(translated_component.source_ids) & text_ids):
                 continue
             if _allowed_visual_text_split(image_component, translated_component):

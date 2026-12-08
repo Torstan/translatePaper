@@ -37,11 +37,10 @@ def body_flow_plan(second_top=90):
 class VisualQaImageTests(unittest.TestCase):
     def test_loaded_plan_retains_drawing_contract_and_warning_severity(self):
         plan = render_plan.PageRenderPlan(
-            7, page_size=(100, 200), output_page_num=1, coordinate_space="pixels",
-            raster_size=(200, 400), items=[render_plan.RenderItem(
+            7, page_size=(100, 200), output_page_num=1,
+            items=[render_plan.RenderItem(
                 "translated_text", ["b"], (10, 20, 80, 60), text="正文",
                 font_size=12, style_name="body", color=(1, 1, 1),
-                raster_lines=["正文"], raster_source_bbox=(8, 18, 82, 62),
                 layout_role="callout", font_policy="source_adapted")],
             ownership_validation=ownership.OwnershipValidationResult([
                 ownership.OwnershipIssue("missing_owner", "warning", 7, "missing source", ["b"])]),
@@ -54,19 +53,6 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(loaded, plan)
         self.assertEqual(qa_visual.detect_ownership_issues(loaded)[0].severity, "warning")
 
-    def test_loaded_plan_rejects_invalid_coordinate_space_and_raster_lines(self):
-        valid = {"page_num": 1, "render_items": [{"kind": "translated_text", "source_ids": ["b"],
-                  "bbox": [10, 20, 80, 60], "text": "正文"}]}
-        invalid = [{**valid, "coordinate_space": "unknown"},
-                   {**valid, "render_items": [{**valid["render_items"][0], "raster_lines": "正文"}]}]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "plan.json"
-            for payload in invalid:
-                with self.subTest(payload=payload):
-                    path.write_text(json.dumps(payload))
-                    with self.assertRaisesRegex(ValueError, "plan.json"):
-                        render_plan.load_render_plan_artifact(path)
-
     def test_loaded_plan_rejects_malformed_optional_fields_at_boundary(self):
         minimal = {"page_num": 1, "render_items": []}
         coverage = {"block_id": "b", "classification": "body", "render_kind": "unrendered",
@@ -74,7 +60,6 @@ class VisualQaImageTests(unittest.TestCase):
         component = {"component_id": "c", "component_kind": "visual", "source_ids": ["b"],
                      "source_bbox": [0, 0, 10, 10], "reason_codes": None}
         invalid = [
-            ({**minimal, "coordinate_space": []}, "coordinate_space"),
             ({**minimal, "coverage_ledger": [coverage]}, "coverage_ledger.component_id"),
             ({**minimal, "components": [component]}, "components.reason_codes"),
         ]
@@ -101,7 +86,7 @@ class VisualQaImageTests(unittest.TestCase):
             sys.path = [path for path in sys.path if path != vendor_path]
             try:
                 qa_visual.load_fitz()
-            except SystemExit:
+            except RuntimeError:
                 pass
             self.assertIn(vendor_path, sys.path)
         finally:
@@ -492,6 +477,59 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues[0].source_ids, ["p013b0004"])
         self.assertEqual(issues[0].bbox, (30.0, 30.0, 70.0, 60.0))
 
+    def test_image_clip_boundary_checks_preserve_mixed_block_visual_entry_without_false_overcapture(self):
+        plan = PageRenderPlan(
+            13,
+            items=[
+                RenderItem(
+                    "original_image_clip",
+                    ["p013b0005"],
+                    (20, 20, 80, 44),
+                    component_id="p013c0001",
+                    component_kind="visual",
+                ),
+                RenderItem(
+                    "translated_text",
+                    ["p013b0005"],
+                    (20, 54, 80, 80),
+                    text="这是紧跟在代码块后面的正文说明。",
+                    component_id="p013c0002",
+                    component_kind="translated_text",
+                ),
+            ],
+            coverage=[
+                CoverageSource("p013b0005", "formula_or_code", component_id="p013c0001", component_kind="visual"),
+                CoverageSource("p013b0005", "body", component_id="p013c0002", component_kind="translated_text"),
+            ],
+            components=[
+                ownership.PageComponent("p013c0001", "visual", ["p013b0005"], (20, 20, 80, 50), clip_bbox=(20, 20, 80, 44), confidence="high"),
+                ownership.PageComponent("p013c0002", "translated_text", ["p013b0005"], (20, 54, 80, 80), clip_bbox=None, confidence="high"),
+            ],
+        )
+        blocks = [
+            {
+                "id": "p013b0005",
+                "text": "This paragraph explains the wait-free consensus protocol and its correctness proof in detail.",
+                "xMin": 20,
+                "yMin": 20,
+                "xMax": 80,
+                "yMax": 80,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source_png = Path(tmp_dir) / "page-013.png"
+            save_source_image(source_png)
+
+            issues = qa_visual.detect_image_clip_boundary_issues(
+                plan,
+                source_png,
+                page_size=(100, 100),
+                source_blocks=blocks,
+            )
+
+        self.assertFalse(any(issue.category == "region_overcapture" for issue in issues))
+        self.assertTrue(any(issue.category == "visual_undercapture" for issue in issues))
+
     def test_image_clip_boundary_checks_report_overcaptured_body_not_in_clip_source_ids(self):
         plan = PageRenderPlan(13, items=[
             RenderItem("original_image_clip", ["p013b0003"], (20, 20, 80, 80)),
@@ -724,23 +762,6 @@ class VisualQaImageTests(unittest.TestCase):
 
         self.assertNotIn("clipped_content", {issue.category for issue in issues})
 
-    def test_clipped_content_rule_allows_minor_component_edge_bleed(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            source_png = Path(tmp_dir) / "page-024.png"
-            save_source_image(source_png, (51, 30, 51, 40))
-            plan = PageRenderPlan(24, items=[
-                RenderItem("original_image_clip", ["p024b0001"], (20, 20, 50, 50), component_id="p024c0001"),
-                RenderItem("original_image_clip", ["p024b0002"], (52, 20, 80, 50), component_id="p024c0001"),
-            ])
-
-            issues = qa_visual.detect_image_clip_boundary_issues(
-                plan,
-                source_png,
-                page_size=(100, 100),
-            )
-
-        self.assertNotIn("clipped_content", {issue.category for issue in issues})
-
     def test_clipped_content_rule_allows_dark_content_on_inside_clip_edge(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-024.png"
@@ -922,10 +943,16 @@ class VisualQaReportTests(unittest.TestCase):
             saved = qa_visual.generate_visual_qa_report([artifact], output_dir=root / "saved")
             live_payload = json.loads(live.json_path.read_text(encoding="utf-8"))
             saved_payload = json.loads(saved.json_path.read_text(encoding="utf-8"))
+            saved_md = saved.markdown_path.read_text(encoding="utf-8")
         self.assertEqual(live_payload, saved_payload)
-        self.assertGreater(live_payload["issue_count"], 0)
+        self.assertEqual(saved_payload["checked_pages"], [31])
+        self.assertEqual(saved_payload["plan_artifact_paths"], [str(artifact)])
+        self.assertEqual(saved_payload["warning_count"], 1)
         self.assertEqual({issue["category"] for issue in live_payload["issues"]},
                          {"missing_ownership", "text_protected_overlap", "body_font_consistency"})
+        ownership_issue = next(issue for issue in saved_payload["issues"] if issue["category"] == "missing_ownership")
+        self.assertEqual((ownership_issue["severity"], ownership_issue["render_kind"]), ("warning", "ownership"))
+        self.assertIn("missing_ownership", saved_md)
 
     def test_detect_ownership_issues_maps_validation_codes(self):
         plan = PageRenderPlan(21, ownership_validation=ownership.OwnershipValidationResult([
@@ -966,81 +993,6 @@ class VisualQaReportTests(unittest.TestCase):
         self.assertEqual(issues[1].artifact_paths, {"component_ids": "p021c0002,p021c0003"})
         self.assertEqual(issues[3].artifact_paths, {})
 
-    def test_generate_visual_qa_report_includes_ownership_issues_when_plan_loaded(self):
-        plan = {
-            "page_num": 22,
-            "render_items": [],
-            "coverage_ledger": [],
-            "protected_regions": [],
-            "validation_results": [],
-            "ownership_validation": {
-                "ok": False,
-                "issues": [
-                    {
-                        "issue_code": "duplicate_owner",
-                        "severity": "error",
-                        "message": "source block p022b0001 has multiple owners",
-                        "source_ids": ["p022b0001"],
-                        "component_ids": ["p022c0001", "p022c0002"],
-                        "bboxes": [[10, 20, 30, 40]],
-                    }
-                ],
-            },
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-022.render-plan.json"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=tmp_path,
-            )
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(report_json["issue_count"], 1)
-        self.assertEqual(report_json["issues"][0]["category"], "duplicate_ownership")
-        self.assertEqual(report_json["issues"][0]["render_kind"], "ownership")
-
-    def test_generate_visual_qa_report_preserves_ownership_warning_severity(self):
-        plan = {
-            "page_num": 135,
-            "render_items": [],
-            "coverage_ledger": [],
-            "protected_regions": [],
-            "validation_results": [],
-            "ownership_validation": {
-                "ok": False,
-                "issues": [
-                    {
-                        "issue_code": "visual_clip_undercaptures_source",
-                        "severity": "warning",
-                        "message": "visual component clip does not cover its source bbox",
-                        "source_ids": ["p135b0027"],
-                        "component_ids": ["p135c0003"],
-                        "bboxes": [[72.33, 714.57, 507.99, 720.75]],
-                    }
-                ],
-            },
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-135.render-plan.json"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=tmp_path,
-            )
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-            report_md = report.markdown_path.read_text(encoding="utf-8")
-
-        self.assertEqual(report_json["error_count"], 0)
-        self.assertEqual(report_json["warning_count"], 1)
-        self.assertEqual(report_json["highest_severity"], "warning")
-        self.assertEqual(report_json["issues"][0]["severity"], "warning")
-        self.assertIn("visual_clip_undercaptures_source", report_md)
-
     def test_generate_visual_qa_report_writes_deterministic_json_and_markdown(self):
         issues = [
             qa_visual.VisualQaIssue(
@@ -1069,9 +1021,18 @@ class VisualQaReportTests(unittest.TestCase):
                 checked_pages=[2, 1],
                 png_paths={2: "/tmp/rendered/page-002.png", 1: "/tmp/rendered/page-001.png"},
             )
-
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-            report_md = report.markdown_path.read_text(encoding="utf-8")
+            first_json = report.json_path.read_bytes()
+            first_md = report.markdown_path.read_bytes()
+            repeated = qa_visual.write_visual_qa_report(
+                issues,
+                output_dir,
+                checked_pages=[2, 1],
+                png_paths={2: "/tmp/rendered/page-002.png", 1: "/tmp/rendered/page-001.png"},
+            )
+            self.assertEqual(first_json, repeated.json_path.read_bytes())
+            self.assertEqual(first_md, repeated.markdown_path.read_bytes())
+            report_json = json.loads(first_json.decode("utf-8"))
+            report_md = first_md.decode("utf-8")
 
         self.assertEqual(report.issue_count, 2)
         self.assertEqual(report.error_count, 1)
@@ -1083,59 +1044,6 @@ class VisualQaReportTests(unittest.TestCase):
         self.assertEqual(report_json["issues"][1]["source_ids"], ["p002b0003"])
         self.assertIn("# Visual QA Report", report_md)
         self.assertIn("blank_clip", report_md)
-
-    def test_generate_visual_qa_report_is_stable_for_same_inputs(self):
-        issues = [
-            qa_visual.VisualQaIssue(
-                category="bounds",
-                severity="error",
-                page_num=3,
-                message="outside page bounds",
-                bbox=(3, 2, 1, 0),
-            )
-        ]
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            output_dir = Path(tmp_dir)
-
-            first = qa_visual.write_visual_qa_report(
-                issues,
-                output_dir,
-                checked_pages=[3],
-                png_paths={3: output_dir / "page-003.png"},
-            )
-            first_json = first.json_path.read_bytes()
-            first_markdown = first.markdown_path.read_bytes()
-            second = qa_visual.write_visual_qa_report(
-                issues,
-                output_dir,
-                checked_pages=[3],
-                png_paths={3: output_dir / "page-003.png"},
-            )
-
-            self.assertEqual(first_json, second.json_path.read_bytes())
-            self.assertEqual(first_markdown, second.markdown_path.read_bytes())
-
-    def test_generate_visual_qa_report_loads_plan_artifact_pages(self):
-        plan = {
-            "page_num": 7,
-            "render_items": [],
-            "coverage_ledger": [],
-            "protected_regions": [],
-            "validation_results": [],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            plan_path = Path(tmp_dir) / "page-007.render-plan.json"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=Path(tmp_dir),
-            )
-
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(report_json["checked_pages"], [7])
-        self.assertEqual(report_json["plan_artifact_paths"], [str(plan_path)])
 
     def test_generate_visual_qa_report_invokes_png_rendering_when_pdf_given(self):
         plan = {

@@ -7,13 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import qa_visual
-import translate_pdf_parallel as parallel
 import render_pdf
 import render_plan
 import pipeline
 import ownership
 import translation_batch
-from PIL import Image
 
 
 class FinalRenderPlanTests(unittest.TestCase):
@@ -216,19 +214,13 @@ class FinalRenderPlanTests(unittest.TestCase):
     def test_coverage_rejects_clip_that_does_not_cover_its_source(self):
         block = {"id": "p001b0001", "text": "Figure content.",
                  "xMin": 50, "yMin": 50, "xMax": 100, "yMax": 100}
-        for coordinate_space, clip, raster_size in (
-            ("points", (120, 120, 170, 170), None),
-            ("pixels", (240, 240, 340, 340), (400, 400)),
-        ):
-            with self.subTest(coordinate_space=coordinate_space):
-                plan = render_plan.PageRenderPlan(
-                    page_num=1, page_size=(200, 200), coordinate_space=coordinate_space,
-                    raster_size=raster_size,
-                    items=[render_plan.RenderItem("original_image_clip", [block["id"]], clip)],
-                    coverage=[render_plan.CoverageSource(block["id"], "figure_region")],
-                )
-                self.assertTrue(any("outside" in issue for issue in
-                                    render_plan.validate_plan_coverage(1, [block], plan)))
+        plan = render_plan.PageRenderPlan(
+            page_num=1, page_size=(200, 200),
+            items=[render_plan.RenderItem("original_image_clip", [block["id"]], (120, 120, 170, 170))],
+            coverage=[render_plan.CoverageSource(block["id"], "figure_region")],
+        )
+        self.assertTrue(any("outside" in issue for issue in
+                            render_plan.validate_plan_coverage(1, [block], plan)))
 
     def test_translation_quality_rejects_missing_tail_and_reordered_fragments(self):
         block = {"id": "p001b0001", "text": "A detailed explanation of the complete process."}
@@ -283,8 +275,6 @@ class FinalRenderPlanTests(unittest.TestCase):
             _, block, _, _ = self.make_page(root)
             block["yMax"] = 38
             translations = {block["id"]: "这段正文需要扩展文本框才能保持统一字号。" * 4}
-            self.assertTrue(callable(getattr(pipeline, "build_final_page_plan", None)),
-                            "final plan generation needs one complete entry point")
             with patch("subprocess.run", side_effect=AssertionError("planning must not invoke a model")):
                 plan = pipeline.build_final_page_plan(
                     1, [block], translations, (200, 220), output_page_num=3,
@@ -310,8 +300,6 @@ class FinalRenderPlanTests(unittest.TestCase):
             root = Path(tmp)
             _, block, translations, plan = self.make_page(root)
             plan.components.clear()
-            self.assertTrue(callable(getattr(pipeline, "build_final_page_plan", None)),
-                            "final plan generation must reject invalid ownership itself")
             with patch.object(pipeline, "_arranged_page_plan", return_value=(plan, False)):
                 with self.assertRaisesRegex(RuntimeError, "owner"):
                     pipeline.build_final_page_plan(
@@ -457,19 +445,15 @@ class FinalRenderPlanTests(unittest.TestCase):
                 }
                 for batch in batches
             }))
-            self.assertTrue(callable(getattr(pipeline, "translate_pages", None)),
-                            "translation must own cache recovery and boundary repair")
             with patch("subprocess.run", side_effect=AssertionError("cached repair must not invoke Codex")):
                 final_translations, translated_blocks = pipeline.translate_pages(
                     selected, (623, 801), job, pipeline.DocumentOptions(model="test"),
                 )
                 result = pipeline.render_translated_pdf(
-                    source, root / "output.pdf", selected, final_translations, (623, 801), 72, job,
-                    render_mode="vector",
+                    source, root / "output.pdf", selected, final_translations, 72, job,
                 )
                 repeated = pipeline.render_translated_pdf(
-                    source, root / "repeated.pdf", selected, final_translations, (623, 801), 72, job,
-                    render_mode="vector",
+                    source, root / "repeated.pdf", selected, final_translations, 72, job,
                 )
             self.assertEqual(translated_blocks, 2)
             self.assertEqual(json.loads(job["translations_path"].read_text()), translations)
@@ -501,7 +485,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             self.assertEqual([p.page_size for p in result.plans], [(420, 300), (300, 300)])
             self.assertEqual([p.output_page_num for p in result.plans], [1, 2])
             before = [render_plan.render_plan_json_dumps(p) for p in result.plans]
-            args = SimpleNamespace(render_mode="vector", strict_qa=True, qa_mode="sample",
+            args = SimpleNamespace(strict_qa=True, qa_mode="sample",
                                    qa_sample_size=0, qa_batch_chars=7000, model="test", reasoning_effort="low", retries=1)
             with (
                 patch.object(pipeline, "_arranged_page_plan", side_effect=AssertionError("QA rebuilt a plan")),
@@ -509,7 +493,7 @@ class FinalRenderPlanTests(unittest.TestCase):
                 patch.object(qa_visual, "load_render_plan_artifact", side_effect=AssertionError("QA reloaded a plan")),
                 patch.object(pipeline.qa, "choose_items_for_qa", return_value=[]),
             ):
-                report = pipeline.run_qa_for_job(selected, translations, job, (200, 300), args,
+                report = pipeline.run_qa_for_job(selected, job, (200, 300), args,
                                                  output_pdf_path=output, render_result=result)
             self.assertEqual([render_plan.render_plan_json_dumps(p) for p in result.plans], before)
             payload = json.loads(Path(report["visual_report_json"]).read_text())
@@ -518,95 +502,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             self.assertEqual(payload["error_count"], 0)
             self.assertEqual(report["deterministic_issue_count"], 0)
 
-    def test_raster_uses_actual_pixel_plan_and_page_dimensions_for_qa(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "source.pdf"
-            output = root / "output.pdf"
-            job = {"job_dir": root, "pages_dir": root / "pages",
-                   "translated_pages_dir": root / "translated_pages", "plans_dir": root / "plans"}
-            job["pages_dir"].mkdir()
-            job["translated_pages_dir"].mkdir()
-            with render_pdf.load_fitz().open() as doc:
-                doc.new_page(width=200, height=220)
-                doc.new_page(width=260, height=300)
-                doc.save(source)
-            Image.new("RGB", (200, 220), "white").save(job["pages_dir"] / "page-001.png")
-            Image.new("RGB", (260, 300), "white").save(job["pages_dir"] / "page-002.png")
-            block = {"id": "p002b0001", "page": 2, "block_index": 1,
-                     "text": "A complete explanation of the method.",
-                     "xMin": 20, "yMin": 30, "xMax": 230, "yMax": 90}
-            selected = [(1, []), (2, [block])]
-            translations = {block["id"]: "这个方法的完整说明。"}
-            result = pipeline.render_translated_pdf(source, output, selected, translations,
-                                                    (200, 220), 72, job, render_mode="raster")
-            self.assertEqual([plan.coordinate_space for plan in result.plans], ["pixels", "pixels"])
-            self.assertEqual([plan.raster_size for plan in result.plans], [(200, 220), (260, 300)])
-            item = next(item for item in result.plans[1].items if item.kind == "translated_text")
-            self.assertTrue(item.raster_lines)
-            self.assertIsNotNone(item.font_size)
-            artifact = json.loads((job["plans_dir"] / "page-002.render-plan.json").read_text())
-            self.assertEqual(artifact["coordinate_space"], "pixels")
-            self.assertEqual(artifact["render_items"][0]["raster_lines"], item.raster_lines)
-            self.assertEqual(artifact["validation_results"]["errors"], [])
-            with render_pdf.load_fitz().open(output) as doc:
-                self.assertEqual([(page.rect.width, page.rect.height) for page in doc],
-                                 [(200, 220), (260, 300)])
-            args = SimpleNamespace(render_mode="raster", strict_qa=True, qa_mode="sample",
-                                   qa_sample_size=0, qa_batch_chars=7000, model="test",
-                                   reasoning_effort="low", retries=1)
-            with (patch.object(pipeline, "_arranged_page_plan",
-                               side_effect=AssertionError("raster QA rebuilt vector layout")),
-                  patch.object(pipeline.qa, "choose_items_for_qa", return_value=[])):
-                report = pipeline.run_qa_for_job(selected, translations, job, (200, 220), args,
-                                                 output_pdf_path=output, render_result=result)
-            self.assertEqual(report["deterministic_issue_count"], 0)
-            self.assertEqual(len(report["plan_artifact_paths"]), 2)
-
-    def test_raster_rejects_missing_draw_box_before_replacing_pdf(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "source.pdf"
-            output = root / "output.pdf"
-            with render_pdf.load_fitz().open() as doc:
-                doc.new_page(width=200, height=220)
-                doc.save(source)
-            output.write_bytes(b"existing output")
-            job = {"job_dir": root, "pages_dir": root / "pages",
-                   "translated_pages_dir": root / "translated_pages", "plans_dir": root / "plans"}
-            job["pages_dir"].mkdir()
-            job["translated_pages_dir"].mkdir()
-            Image.new("RGB", (200, 220), "white").save(job["pages_dir"] / "page-001.png")
-            block = {"id": "p001b0001", "page": 1, "block_index": 1,
-                     "text": "A complete source paragraph.",
-                     "xMin": 20, "yMin": 30, "xMax": 180, "yMax": 70}
-            with (patch.object(pipeline, "build_render_boxes", return_value={}),
-                  patch.object(pipeline, "avoid_protected_boxes", return_value=None)):
-                with self.assertRaisesRegex(RuntimeError, "no raster text box"):
-                    pipeline.render_translated_pdf(source, output, [(1, [block])],
-                                                   {block["id"]: "完整译文。"}, (200, 220), 72,
-                                                   job, render_mode="raster")
-            self.assertEqual(output.read_bytes(), b"existing output")
-            artifact = json.loads((job["plans_dir"] / "page-001.render-plan.json").read_text())
-            self.assertIn("no raster text box", "\n".join(artifact["validation_results"]["errors"]))
-
-    def test_raster_plan_rejects_lines_that_omit_text(self):
-        block = {"id": "p001b0001", "text": "The complete method description."}
-        item = render_plan.RenderItem("translated_text", [block["id"]], (10, 10, 180, 80),
-                                      text="完整的方法说明。", font_size=14,
-                                      raster_lines=["完整的"])
-        plan = render_plan.PageRenderPlan(page_num=1, items=[item], raster_size=(200, 220),
-                                          coordinate_space="pixels",
-                                          coverage=[render_plan.CoverageSource(block["id"], "body")])
-        _, errors = pipeline.validate_raster_page_plan(plan, [block])
-        self.assertTrue(any("raster lines" in error for error in errors), errors)
-        item.text = "完整的"
-        _, errors = pipeline.validate_raster_page_plan(
-            plan, [block], translations={block["id"]: "完整的方法说明。"},
-        )
-        self.assertTrue(any("translated content" in error for error in errors), errors)
-
-    def raster_mixed_page(self):
+    def mixed_page(self):
         blocks = [
             {"id": "p001b0001", "page": 1, "block_index": 1,
              "text": "first := input\nPROOF. A complete explanation of the result.",
@@ -628,25 +524,8 @@ class FinalRenderPlanTests(unittest.TestCase):
                         "p001b0002": "后面的正文仍然正常翻译。"}
         return blocks, translations, analysis
 
-    def test_raster_renders_mixed_components_and_neighbor_once(self):
-        blocks, translations, analysis = self.raster_mixed_page()
-        for dpi in (72, 144):
-            with self.subTest(dpi=dpi):
-                plan, initial = pipeline.build_raster_page_plan(
-                    1, blocks, translations, dpi, (200 * dpi // 72, 280 * dpi // 72),
-                    (200, 280), source_analysis=analysis,
-                )
-                _, errors = pipeline.validate_raster_page_plan(plan, blocks, initial, translations)
-                self.assertEqual(errors, [])
-                self.assertEqual([i.text for i in plan.items if i.kind == "translated_text"],
-                                 ["证明：这是完整正文。", "后面的正文仍然正常翻译。"])
-                self.assertEqual({i.component_id for i in plan.items},
-                                 {c.component_id for c in analysis.components})
-                body = next(i for i in plan.items if i.text == "证明：这是完整正文。")
-                self.assertGreaterEqual(body.raster_source_bbox[1], 100 * dpi // 72)
-
     def test_merged_body_does_not_cover_missing_visual_component_of_same_source(self):
-        blocks, translations, analysis = self.raster_mixed_page()
+        blocks, translations, analysis = self.mixed_page()
         blocks[1].update(yMin=154, yMax=194)
         analysis.components[-1] = replace(analysis.components[-1], source_bbox=(20, 154, 180, 194))
         plan = render_plan.PageRenderPlan(1, page_size=(200, 280), components=analysis.components)
@@ -676,65 +555,6 @@ class FinalRenderPlanTests(unittest.TestCase):
             self.assertTrue(checks["coverage_errors"], errors)
             self.assertTrue(all(entry.rendered for entry in candidate.ledger if entry.component_kind == "translated_text"))
             self.assertFalse(next(entry.rendered for entry in candidate.ledger if entry.component_kind == "visual"))
-
-    def test_raster_rejects_missing_mixed_component_even_if_source_id_is_covered(self):
-        blocks, translations, analysis = self.raster_mixed_page()
-        plan, _ = pipeline.build_raster_page_plan(
-            1, blocks, translations, 72, (200, 280), (200, 280), source_analysis=analysis,
-        )
-        body_id = analysis.components[1].component_id
-        plan.items = [i for i in plan.items if i.component_id != body_id]
-        plan.coverage = [e for e in plan.coverage if e.component_id != body_id]
-        _, errors = pipeline.validate_raster_page_plan(plan, blocks, translations=translations)
-        self.assertTrue(any(body_id in error for error in errors), errors)
-
-    def test_raster_preserves_unresolved_mixed_body_with_explicit_image_fallback(self):
-        blocks, translations, analysis = self.raster_mixed_page()
-        del translations["p001b0001"]
-        plan, initial = pipeline.build_raster_page_plan(
-            1, blocks, translations, 72, (200, 280), (200, 280), source_analysis=analysis,
-        )
-        _, errors = pipeline.validate_raster_page_plan(plan, blocks, initial, translations)
-        self.assertEqual(errors, [])
-        body = [i for i in plan.items if i.component_id == analysis.components[1].component_id]
-        self.assertEqual(len(body), 1)
-        self.assertEqual(body[0].kind, "original_image_clip")
-        self.assertEqual(body[0].bbox, (20, 100, 180, 150))
-        self.assertTrue(body[0].fallback_reason)
-
-    def test_raster_rejects_erasing_the_visual_part_of_a_mixed_block(self):
-        blocks, translations, analysis = self.raster_mixed_page()
-        plan, _ = pipeline.build_raster_page_plan(
-            1, blocks, translations, 72, (200, 280), (200, 280), source_analysis=analysis,
-        )
-        body = next(i for i in plan.items if i.text == "证明：这是完整正文。")
-        body.raster_source_bbox = (20, 20, 180, 150)
-        _, errors = pipeline.validate_raster_page_plan(plan, blocks, translations=translations)
-        self.assertTrue(any("erase" in error for error in errors), errors)
-
-    def test_raster_mixed_drawing_does_not_erase_the_entire_source_block(self):
-        blocks, translations, analysis = self.raster_mixed_page()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            job = {"job_dir": root, "pages_dir": root / "pages", "plans_dir": root / "plans",
-                   "translated_pages_dir": root / "translated_pages"}
-            job["pages_dir"].mkdir()
-            job["translated_pages_dir"].mkdir()
-            source = Image.new("RGB", (200, 280), "white")
-            source.paste((0, 0, 0), (30, 30, 100, 60))
-            source.paste((255, 0, 0), (30, 80, 40, 90))
-            source.save(job["pages_dir"] / "page-001.png")
-            plans = pipeline.render_pages([(1, blocks)], translations, 72, job,
-                                          source_analysis_by_page={1: analysis})
-            with Image.open(pipeline.translated_page_path(1, job)) as output:
-                self.assertEqual(output.convert("RGB").crop((20, 20, 180, 70)).tobytes(),
-                                 source.crop((20, 20, 180, 70)).tobytes())
-                self.assertEqual(output.convert("RGB").getpixel((35, 85)), (255, 0, 0))
-                body_pixels = output.convert("RGB").crop((20, 100, 180, 150))
-                self.assertLess(body_pixels.convert("L").getextrema()[0], 200)
-            artifact = json.loads((job["plans_dir"] / "page-001.render-plan.json").read_text())
-            self.assertEqual(artifact["validation_results"]["errors"], [])
-            self.assertEqual(len(plans), 1)
 
     def test_visual_qa_does_not_silently_skip_missing_output_page(self):
         with tempfile.TemporaryDirectory() as tmp:

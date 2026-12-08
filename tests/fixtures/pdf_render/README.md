@@ -7,10 +7,10 @@ Use a stable page prefix such as `wait-free/page-001` or a similarly scoped docu
 - `source_pages/`: extracted source page block data.
 - `translations/`: cached translations for translation-eligible source blocks.
 - `expected_plans/`: expected render-plan assertions such as classifications, render kinds, styles, protected regions, and coverage requirements.
-- `expected_qa/`: expected deterministic QA assertions for visual and layout checks.
-- `rendered_png/`: optional rendered PNG samples used for visual QA diagnostics.
 
-Empty directories are tracked with `.gitkeep` until real page fixtures are added.
+`tests/test_pdf_render_fixtures.py` validates every fixture against its
+`expected_plans/` assertions and runs `qa_visual` geometry, style, and
+ownership checks directly on the built plan.
 
 ## User-Reported Visual Defect Workflow
 
@@ -23,7 +23,7 @@ the visual QA report and rendered PNG that show the defect.
 Create the smallest page set that reproduces the defect. Prefer one page; add
 adjacent pages only when cross-page context changes classification, headers,
 references, or body flow. Keep the same document/page prefix under
-`source_pages/`, `translations/`, `expected_plans/`, and `expected_qa/` so the
+`source_pages/`, `translations/`, and `expected_plans/` so the
 fixture runner can compare all inputs for the same defect.
 
 Build the failing fixture first:
@@ -34,21 +34,18 @@ Build the failing fixture first:
 3. Add expected classifications, render kinds, protected-region bboxes, style
    names, and coverage requirements to
    `expected_plans/<document>/page-NNN.json`.
-4. Add expected QA assertions to `expected_qa/<document>/page-NNN.json`; use a
-   precise failure category such as overlap, blank clip, clipped content,
-   overcapture, style mismatch, or body-flow spacing.
-5. Run the targeted fixture test and confirm it fails for the reported defect:
+4. Run the targeted fixture test and confirm it fails for the reported defect:
 
 ```bash
-PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache python3 -m unittest tests.test_pdf_render_fixtures -v
+PYTHONPATH=vendor PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache python3.12 -m unittest tests.test_pdf_render_fixtures -v
 ```
 
 Only after the failing fixture exists should the renderer, classifier, layout,
 or QA code be changed. The fix is accepted when the new fixture passes together
-with the layout guard tests:
+with the layout and full regression suite:
 
 ```bash
-PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache python3 -m unittest tests.test_pdf_render_fixture_layout tests.test_pdf_render_fixtures -v
+PYTHONPATH=vendor PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache python3.12 -m unittest tests.test_pdf_render_fixtures tests.test_layout -v
 ```
 
 ## Ownership Assertions

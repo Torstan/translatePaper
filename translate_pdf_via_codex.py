@@ -20,7 +20,6 @@ def main():
     parser.add_argument("--model", default="gpt-5.5")
     parser.add_argument("--reasoning-effort", default="low")
     parser.add_argument("--force-ocr", action="store_true")
-    parser.add_argument("--render-mode", choices=["vector", "raster"], default="vector")
     args = parser.parse_args()
     pipeline.set_work_dir(Path(args.work_dir))
 
@@ -29,7 +28,7 @@ def main():
         pipeline.DocumentOptions(
             dpi=args.dpi, batch_chars=args.batch_chars, page_start=args.page_start,
             page_end=args.page_end, model=args.model, reasoning_effort=args.reasoning_effort,
-            force_ocr=args.force_ocr, render_mode=args.render_mode,
+            force_ocr=args.force_ocr,
         ),
         job_name=args.job_name or None,
     )

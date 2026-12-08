@@ -109,7 +109,7 @@ def run_batches(
     return translations
 
 
-def translation_schema() -> dict:
+def items_object_schema(fields: list[str]) -> dict:
     return {
         "type": "object",
         "properties": {
@@ -117,11 +117,8 @@ def translation_schema() -> dict:
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "properties": {
-                        "id": {"type": "string"},
-                        "translation": {"type": "string"},
-                    },
-                    "required": ["id", "translation"],
+                    "properties": {name: {"type": "string"} for name in fields},
+                    "required": list(fields),
                     "additionalProperties": False,
                 },
             }
@@ -131,11 +128,35 @@ def translation_schema() -> dict:
     }
 
 
-def translation_request_key(batch: TranslationBatch, model: str, reasoning_effort: str) -> str:
-    request = {"prompt": make_prompt(batch.items), "schema": translation_schema(),
-               "model": model, "reasoning_effort": reasoning_effort}
+def json_request_key(prompt: str, schema: dict, model: str, reasoning_effort: str) -> str:
+    request = {"prompt": prompt, "schema": schema, "model": model, "reasoning_effort": reasoning_effort}
     encoded = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def chunk_items_by_chars(items: list[dict], max_chars: int, text_key: str) -> list[list[dict]]:
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    current_chars = 0
+    for item in items:
+        item_chars = len(item[text_key])
+        if current and current_chars + item_chars > max_chars:
+            chunks.append(current)
+            current = []
+            current_chars = 0
+        current.append(item)
+        current_chars += item_chars
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def translation_schema() -> dict:
+    return items_object_schema(["id", "translation"])
+
+
+def translation_request_key(batch: TranslationBatch, model: str, reasoning_effort: str) -> str:
+    return json_request_key(make_prompt(batch.items), translation_schema(), model, reasoning_effort)
 
 
 def write_schema(path: Path):

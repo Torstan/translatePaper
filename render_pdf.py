@@ -1,5 +1,4 @@
 import io
-import sys
 from pathlib import Path
 
 from PIL import Image
@@ -8,6 +7,7 @@ from geometry import bbox_intersection, page_to_pixel_crop_box
 from layout import (
     TextStyle,
     drawable_pdf_line_tokens,
+    load_fitz,
     pdf_token_font,
     pdf_token_fontfile,
     pdf_token_width,
@@ -17,23 +17,6 @@ from layout import (
 )
 from render_plan import TEXT_RENDER_KINDS, VECTOR_BODY_COLOR, RenderItem
 from regions import grouped_image_row_clips, image_info_preserve_bbox, valid_image_insert_bbox
-
-
-TOOL_ROOT = Path(__file__).resolve().parent
-VENDOR_ROOT = TOOL_ROOT / "vendor"
-
-
-def load_fitz():
-    if str(VENDOR_ROOT) not in sys.path:
-        sys.path.insert(0, str(VENDOR_ROOT))
-    try:
-        import fitz
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(
-            "PDF rendering requires PyMuPDF. "
-            "Install it with: python3 -m pip install --target vendor pymupdf"
-        ) from exc
-    return fitz
 
 
 def insert_vector_textbox(
@@ -48,17 +31,18 @@ def insert_vector_textbox(
     paragraph_spacing: float = 0.0,
     min_line_height_factor: float | None = None,
     min_paragraph_spacing: float | None = None,
+    style: TextStyle | None = None,
 ):
     if not text.strip() or rect.is_empty:
         return True
 
-    style = TextStyle(
+    fit_style = style if style is not None else TextStyle(
         font_size=font_size, line_height_factor=line_height_factor,
         paragraph_spacing=paragraph_spacing,
-        color=color, min_line_height_factor=min_line_height_factor,
+        min_line_height_factor=min_line_height_factor,
         min_paragraph_spacing=min_paragraph_spacing,
     )
-    plan = text_box_fit_plan(fitz, text, rect.width, rect.height, style, font_size=font_size)
+    plan = text_box_fit_plan(fitz, text, rect.width, rect.height, fit_style, font_size=font_size)
     if plan is None:
         return False
     draw_mixed_pdf_lines(
@@ -93,23 +77,8 @@ def draw_mixed_pdf_lines(
                 continue
             fontname = pdf_token_font(token)
             fontfile = pdf_token_fontfile(token)
-            if fontfile:
-                page.insert_text(
-                    (x, y),
-                    token,
-                    fontsize=font_size,
-                    fontname=fontname,
-                    fontfile=fontfile,
-                    color=color,
-                )
-            else:
-                page.insert_text(
-                    (x, y),
-                    token,
-                    fontsize=font_size,
-                    fontname=fontname,
-                    color=color,
-                )
+            kwargs = {"fontfile": fontfile} if fontfile else {}
+            page.insert_text((x, y), token, fontsize=font_size, fontname=fontname, color=color, **kwargs)
             x += pdf_token_width(fitz, token, font_size)
         y += line_height
 
@@ -215,13 +184,7 @@ def render_plan_item(out_page, src_page, fitz, item: RenderItem, dpi: int, sourc
     if item.kind in TEXT_RENDER_KINDS:
         style = text_style(render_text_style_name(item))
         color = item.color if item.kind == "translated_text" else VECTOR_BODY_COLOR
-        if insert_vector_textbox(
-            out_page, fitz, rect, item.text, item.font_size or style.font_size, color,
-            line_height_factor=style.line_height_factor,
-            paragraph_spacing=style.paragraph_spacing,
-            min_line_height_factor=style.min_line_height_factor,
-            min_paragraph_spacing=style.min_paragraph_spacing,
-        ):
+        if insert_vector_textbox(out_page, fitz, rect, item.text, item.font_size or style.font_size, color, style=style):
             return
         raise RuntimeError(f"text item {item.source_ids or item.fallback_reason} did not fit during render")
     if item.kind == "original_image_clip":
@@ -238,22 +201,3 @@ def render_plan_item(out_page, src_page, fitz, item: RenderItem, dpi: int, sourc
             return
         insert_source_clip(src_page, out_page, fitz, item.bbox, dpi)
         return
-
-
-def write_raster_pdf(pdf_output: Path, image_paths: list[Path], page_size) -> None:
-    """Assemble one PDF page per raster image; publish only after all pages succeed."""
-    fitz = load_fitz()
-    single_size = len(page_size) == 2 and isinstance(page_size[0], (int, float))
-    page_sizes = [page_size] * len(image_paths) if single_size else page_size
-    if len(page_sizes) != len(image_paths):
-        raise ValueError("raster page sizes do not match image paths")
-    with fitz.open() as doc:
-        for image_path, (width, height) in zip(image_paths, page_sizes):
-            if not image_path.exists():
-                raise FileNotFoundError(f"missing translated raster page: {image_path}")
-            page = doc.new_page(width=width, height=height)
-            page.insert_image(page.rect, filename=str(image_path))
-        pdf_output.parent.mkdir(parents=True, exist_ok=True)
-        tmp_output = pdf_output.with_name(f"{pdf_output.name}.tmp")
-        doc.save(tmp_output, garbage=4, deflate=True)
-        tmp_output.replace(pdf_output)

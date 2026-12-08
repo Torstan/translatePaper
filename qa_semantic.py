@@ -5,7 +5,7 @@ import re
 import textwrap
 from pathlib import Path
 
-from translation_batch import execute_json_task, validate_text_items
+from translation_batch import chunk_items_by_chars, execute_json_task, items_object_schema, validate_text_items
 
 
 def normalize_english(text: str) -> str:
@@ -17,25 +17,7 @@ def normalize_english(text: str) -> str:
 
 
 def make_schema(path: Path):
-    schema = {
-        "type": "object",
-        "properties": {
-            "items": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string"},
-                        "back_translation": {"type": "string"},
-                    },
-                    "required": ["id", "back_translation"],
-                    "additionalProperties": False,
-                },
-            }
-        },
-        "required": ["items"],
-        "additionalProperties": False,
-    }
+    schema = items_object_schema(["id", "back_translation"])
     path.write_text(json.dumps(schema, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -59,10 +41,6 @@ def make_prompt(batch):
     return intro + "\n" + json.dumps({"items": batch}, ensure_ascii=False, indent=2)
 
 
-def validate_backtranslation_payload(payload, expected_ids: set[str]) -> dict[str, str]:
-    return validate_text_items(payload, expected_ids, "back_translation", str.strip)
-
-
 def run_backtranslation(
     items,
     batch_chars: int,
@@ -75,25 +53,11 @@ def run_backtranslation(
     schema_path = job_dir / "backtranslate_schema.json"
     make_schema(schema_path)
     results = {}
-    batches = []
-    current = []
-    current_chars = 0
-    for item in items:
-        item_chars = len(item["translation"])
-        if current and current_chars + item_chars > batch_chars:
-            batches.append(current)
-            current = []
-            current_chars = 0
-        current.append(item)
-        current_chars += item_chars
-    if current:
-        batches.append(current)
-
-    for idx, batch in enumerate(batches, start=1):
+    for idx, batch in enumerate(chunk_items_by_chars(items, batch_chars, "translation"), start=1):
         expected_ids = {item["id"] for item in batch}
         results.update(execute_json_task(
             make_prompt(batch), job_dir, f"backtranslate-{idx:02d}", schema_path,
-            validate=lambda payload: validate_backtranslation_payload(payload, expected_ids),
+            validate=lambda payload: validate_text_items(payload, expected_ids, "back_translation", str.strip),
             model=model, reasoning_effort=reasoning_effort, retries=retries,
         ))
     return results
@@ -128,12 +92,12 @@ def classify_block(text: str):
     stripped = text.strip()
     if not stripped:
         return "empty"
-    if len(stripped) <= 80 and "\n" not in stripped:
-        return "short"
     if re.match(r"^(abstract|introduction|conclusion|references)\b", stripped, re.I):
         return "section_header"
     if stripped.endswith(":") and len(stripped) <= 120:
         return "section_header"
+    if len(stripped) <= 80 and "\n" not in stripped:
+        return "short"
     return "body"
 
 

@@ -8,17 +8,17 @@ Translates English PDF papers to Chinese PDFs. It extracts text, uses Codex CLI,
 - `translate_pdf_via_codex.py`: single-PDF CLI.
 - `pipeline.py`: shared `translate_document()` workflow, source analysis, rendering and QA orchestration.
 - `translation_batch.py`: fixed batch execution, resume, incremental cache saves and model retries.
-- `backtranslate_check.py` / `qa_directory_backtranslation.py`: QA.
+- `backtranslate_check.py`: standalone semantic backtranslation QA.
 
 ## Requirements
 
-Python 3.10+, Codex CLI, Poppler, `PyMuPDF`, `Pillow` and a Chinese font. Default: `/usr/share/fonts/truetype/arphic/uming.ttc`.
+Python 3.12+ (with vendored `PyMuPDF` and `Pillow` on macOS via `PYTHONPATH=vendor`), Codex CLI, and Poppler. Vector rendering uses PyMuPDF's built-in `china-s` CJK font (and an optional system math font such as DejaVu Sans for mathematical symbols).
 
-Both vector rendering and raster PDF assembly use PyMuPDF. Raster mode assembles
-the rendered page images directly; XeLaTeX and `.tex` files are no longer used.
+Vector PDF rendering uses PyMuPDF; XeLaTeX and `.tex` files are not used, and
+the former raster render mode has been retired (see `DECISIONS.md`).
 
 Serial and parallel entry points both generate missing cross-page sentence
-repairs before vector or raster rendering. Translation batches and sentence
+repairs before vector rendering. Translation batches and sentence
 repairs share command execution and retries: failed commands, stale output,
 invalid fields, and missing, extra, or duplicate IDs/keys cannot enter the cache.
 An empty repair prefix is valid; an empty repaired sentence is not.
@@ -43,7 +43,8 @@ repairs and deterministic text cleanup, returning final translations and the
 requested source-block count. The response cache stays unmodified by repairs
 and cleanup so resuming cannot strip a sentence prefix twice.
 `render_translated_pdf` consumes those final translations; it no longer accepts
-`model`, `reasoning_effort` or `retries`. Python callers that previously relied on
+`model`, `reasoning_effort`, `retries`, or `page_size` (page dimensions come
+from the source PDF). Python callers that previously relied on
 rendering to repair raw translations must call `translate_pages` first, or use
 the complete `translate_document` workflow. Offline fixtures containing raw
 responses use `finalize_translations` before planning.
@@ -89,8 +90,7 @@ adjustments belong to layout planning.
 ## Usage
 
 ```bash
-cd /mnt/d/ginobili/code/translatePaper
-python3 translate_pdf_parallel.py --source-dir /path/to/pdfs --target-dir /path/to/output --document-workers 1 --page-workers 2 --continue-on-error
+PYTHONPATH=vendor python3.12 translate_pdf_parallel.py --source-dir /path/to/pdfs --target-dir /path/to/output --document-workers 1 --page-workers 2 --continue-on-error
 ```
 
 Output: `<original-name>-Chinese.pdf`.
@@ -118,8 +118,7 @@ when loaded; missing `render_items` is an error, while an explicit empty list is
 valid. `load_render_plan_artifact` and `render_plan_from_json` convert artifacts
 to `PageRenderPlan`; QA detectors consume that type. Exported coverage and
 protected regions are report snapshots, recomputed from the loaded items and
-source obligations. Raster plans record the actual pixel layout, lines and page dimensions;
-vector-only checks do not validate raster drawing.
+source obligations.
 
 Vector rendering validates the final layout before drawing each page, including
 source ownership, coverage, protected geometry, text overlap, style and fit.
@@ -187,14 +186,13 @@ the issue:
 source_pages/<document>/page-NNN.json
 translations/<document>/page-NNN.json
 expected_plans/<document>/page-NNN.json
-expected_qa/<document>/page-NNN.json
 ```
 
 Then run:
 
 ```bash
-PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache python3 -m unittest \
-  tests.test_pdf_render_fixtures tests.test_pdf_render_fixture_layout -v
+PYTHONPATH=vendor PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache python3.12 -m unittest \
+  tests.test_pdf_render_fixtures -v
 ```
 
 Render representative output pages to PNG with Poppler when layout changes:

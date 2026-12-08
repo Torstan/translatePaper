@@ -79,6 +79,12 @@ class SemanticQaModuleTests(unittest.TestCase):
         sampled = qa_semantic.choose_items_for_qa(original_map, translations, "sample", 2)
         self.assertEqual([item["id"] for item in sampled], ["p001b0001", "p002b0001"])
 
+    def test_classify_block_recognizes_short_section_headers(self):
+        self.assertEqual(qa_semantic.classify_block("Abstract"), "section_header")
+        self.assertEqual(qa_semantic.classify_block("Introduction"), "section_header")
+        self.assertEqual(qa_semantic.classify_block("Method Overview:"), "section_header")
+        self.assertEqual(qa_semantic.classify_block("Short body sentence."), "short")
+
     def test_build_report_scores_and_sorts_lowest_first(self):
         original_map = {
             "bad": "This sentence describes a lock-free queue.",

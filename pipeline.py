@@ -3,7 +3,6 @@
 import hashlib
 import html
 import json
-import math
 import os
 import re
 import subprocess
@@ -13,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import median
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 import ownership
 import qa_semantic as qa
@@ -30,11 +29,9 @@ from translation_batch import normalize_translation
 from classify import (
     ENGLISH_FUNCTION_WORDS,
     NORMAL_TRANSLATED_CLASSES,
-    STANDALONE_HEADING_NUMBER_RE,
     cjk_char_count,
     classify_blocks,
     compact_alpha_text,
-    contains_reference_item,
     contains_visual_caption,
     english_function_word_count,
     is_body_enumeration_line,
@@ -48,7 +45,6 @@ from classify import (
     is_page_number,
     apply_reference_continuation,
     is_prose_row_text,
-    is_reference_heading,
     is_running_header_fragment,
     mark_running_headers,
     is_standalone_equation_label,
@@ -56,16 +52,15 @@ from classify import (
     is_trivial_keep,
     is_visual_row_text,
     latin_words,
+    looks_like_reference_item,
     normalize_text,
     reference_block_ids,
     reference_signature,
     should_preserve_as_image,
     should_preserve_first_page_metadata_as_image,
-    same_heading_line,
     short_heading_text,
     source_requires_chinese_translation,
     standalone_heading_number_pairs,
-    starts_like_source_heading,
     starts_reference_item,
     strip_journal_footer_lines,
     translation_appears_untranslated,
@@ -81,17 +76,11 @@ from layout import (
     SHRINK_FIT_MIN_FONT_SIZE,
     TEXT_FIT_EPSILON_PT,
     TextStyle,
-    avoid_protected_boxes,
     body_group_limits,
     body_layout_lanes,
-    build_render_boxes as _layout_build_render_boxes,
     expand_text_boxes_to_fit,
-    fit_font_and_lines,
     layout_horizontal_conflict,
     preferred_text_height_for_item,
-    raster_image_font,
-    raster_line_height,
-    raster_text_should_render_vertical,
     rebalance_body_text_flows,
     release_visual_clip_overcapture_for_text_fit,
     render_font_size_for_style,
@@ -103,7 +92,6 @@ from layout import (
     text_item_fit_metrics,
     text_item_style_issues,
     text_style,
-    target_font_size_for_block,
     validate_plan_style_policy,
     validate_plan_text_fit,
     vertical_expansion_limits,
@@ -134,11 +122,7 @@ from regions import (
     VISUAL_CLIP_PIXEL_FINAL_PAD_PT,
     VISUAL_CLIP_PIXEL_SEARCH_PAD_X_PT,
     VISUAL_CLIP_PIXEL_SEARCH_PAD_Y_PT,
-    block_area_pt,
     block_is_visually_covered_by_region,
-    block_overlap_area_pt,
-    bbox_to_px_box,
-    block_to_px_box,
     build_ocr_preserve_groups,
     build_visual_regions,
     cap_visual_bbox_after_preceding_text,
@@ -188,7 +172,6 @@ def build_job_paths(pdf_path: Path, job_name: str | None):
         "bbox_path": job_dir / "source_bbox.html",
         "source_pages_path": job_dir / "source_pages.json",
         "pages_dir": job_dir / "pages",
-        "translated_pages_dir": job_dir / "translated_pages",
         "plans_dir": job_dir / "plans",
         "schema_path": job_dir / "translation_schema.json",
         "boundary_repairs_path": job_dir / "boundary_sentence_repairs.json",
@@ -291,7 +274,6 @@ def ensure_assets(
     TMP_ROOT.mkdir(parents=True, exist_ok=True)
     job_paths["job_dir"].mkdir(parents=True, exist_ok=True)
     job_paths["pages_dir"].mkdir(parents=True, exist_ok=True)
-    job_paths["translated_pages_dir"].mkdir(parents=True, exist_ok=True)
     bbox_path = job_paths["bbox_path"]
     if refresh or not bbox_path.exists():
         try:
@@ -772,9 +754,7 @@ def final_visual_region_bbox(
             else 12.0
             if region.get("has_caption_seed")
             else 4.0
-            if region.get("has_row_cell_seed")
-            else 4.0
-            if region.get("has_code_seed")
+            if (region.get("has_row_cell_seed") or region.get("has_code_seed"))
             else VISUAL_CLIP_PIXEL_SEARCH_PAD_X_PT
         ),
         pixel_search_pad_y=(
@@ -784,7 +764,11 @@ def final_visual_region_bbox(
             if region.get("has_code_seed")
             else VISUAL_CLIP_PIXEL_SEARCH_PAD_Y_PT
         ),
-        pixel_final_pad=VISUAL_CLIP_PIXEL_FINAL_PAD_PT if formula_only else 0.75 if region.get("has_code_seed") else VISUAL_CLIP_PIXEL_FINAL_PAD_PT,
+        pixel_final_pad=(
+            0.75
+            if (not formula_only and region.get("has_code_seed"))
+            else VISUAL_CLIP_PIXEL_FINAL_PAD_PT
+        ),
     )
     if formula_only:
         region_bbox = (
@@ -1133,39 +1117,22 @@ def analyze_selected_pages(selected_pages, page_size, job_paths=None,
 
 
 def build_translation_batches(selected_pages, max_chars: int, *, page_size=None, job_paths=None,
-                              batch_scope="page", source_analysis_by_page=None):
-    """Choose source content once; batching scope is independent of worker count."""
-    if batch_scope not in {"document", "page"}:
-        raise ValueError(f"unknown batch scope: {batch_scope}")
-    prepared_pages = []
+                              source_analysis_by_page=None):
+    """Choose source content once; batch boundaries are independent of worker count."""
     analyses = source_analysis_by_page
     if analyses is None:
         analyses = analyze_selected_pages(selected_pages, page_size, job_paths)
+    batches = []
     for page_num, page in selected_pages:
-        ownership_result = analyses[page_num]
-        translatable_ids = set(ownership_result.translatable_ids)
-        prepared_pages.append((page_num, [
+        translatable_ids = set(analyses[page_num].translatable_ids)
+        items = [
             {"id": block["id"], "text": block["text"]}
             for block in page if block["id"] in translatable_ids
-        ]))
-    if batch_scope == "document":
-        prepared_pages = [(None, [item for _, items in prepared_pages for item in items])]
-
-    batches = []
-    for page_num, items in prepared_pages:
-        chunks = [[]]
-        current_chars = 0
-        for item in items:
-            if chunks[-1] and current_chars + len(item["text"]) > max_chars:
-                chunks.append([])
-                current_chars = 0
-            chunks[-1].append(item)
-            current_chars += len(item["text"])
-        for chunk_idx, chunk in enumerate(chunks, 1):
-            if chunk:
-                prefix = (f"batch-{chunk_idx:02d}" if page_num is None
-                          else f"page-{page_num:03d}-chunk-{chunk_idx:02d}")
-                batches.append(translation_batch.TranslationBatch(prefix, chunk))
+        ]
+        for chunk_idx, chunk in enumerate(translation_batch.chunk_items_by_chars(items, max_chars, "text"), 1):
+            batches.append(translation_batch.TranslationBatch(
+                f"page-{page_num:03d}-chunk-{chunk_idx:02d}", chunk,
+            ))
     return batches
 
 
@@ -1178,8 +1145,6 @@ def line_needs_terminal_punctuation(line: str) -> bool:
     if len(stripped) < 12:
         return False
     if stripped[-1] in TERMINAL_PUNCTUATION or stripped[-1] in NON_TERMINAL_PUNCTUATION:
-        return False
-    if re.search(r"\n", stripped):
         return False
     if re.fullmatch(r"[A-Za-z0-9_.,:;()[\]{}<>=+\-*/&| \t]+", stripped):
         return False
@@ -1416,11 +1381,9 @@ def boundary_candidate_blocks(blocks) -> list[dict]:
         if not text or is_trivial_keep(text):
             continue
         classification = classes.get(block["id"], "unknown")
-        if classification in {"page_number", "journal_footer", "reference"}:
+        if classification not in {"body", "header_footer"}:
             continue
         if classification == "header_footer" and not source_requires_chinese_translation(text):
-            continue
-        if classification not in {"body", "header_footer"}:
             continue
         enriched = dict(block)
         enriched["_boundary_text"] = text
@@ -1522,8 +1485,10 @@ def detect_cross_page_sentence_splits(
     selected_pages,
     *,
     bbox_lines_by_page: dict[int, list[dict]] | None = None,
+    _headers_marked: bool = False,
 ) -> list[dict]:
-    ordered_pages = sorted(mark_running_headers(selected_pages, bbox_lines_by_page), key=lambda item: item[0])
+    pages = selected_pages if _headers_marked else mark_running_headers(selected_pages, bbox_lines_by_page)
+    ordered_pages = sorted(pages, key=lambda item: item[0])
     candidates = []
     for (previous_page_num, previous_blocks), (next_page_num, next_blocks) in zip(ordered_pages, ordered_pages[1:]):
         if next_page_num != previous_page_num + 1:
@@ -1620,30 +1585,7 @@ def save_boundary_repairs(job_paths, request_key: str, repairs: dict) -> None:
 
 
 def boundary_repair_schema() -> dict:
-    return {
-        "type": "object",
-        "properties": {
-            "items": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "key": {"type": "string"},
-                        "translation": {"type": "string"},
-                        "next_prefix_translation": {"type": "string"},
-                    },
-                    "required": ["key", "translation", "next_prefix_translation"],
-                    "additionalProperties": False,
-                },
-            }
-        },
-        "required": ["items"],
-        "additionalProperties": False,
-    }
-
-
-def write_boundary_repair_schema(path: Path) -> None:
-    path.write_text(json.dumps(boundary_repair_schema(), ensure_ascii=False, indent=2), encoding="utf-8")
+    return translation_batch.items_object_schema(["key", "translation", "next_prefix_translation"])
 
 
 def make_boundary_repair_prompt(items: list[dict]) -> str:
@@ -1674,11 +1616,10 @@ def boundary_repair_prompt_items(candidates: list[dict], translations: dict) -> 
 
 def boundary_repair_request_key(candidates: list[dict], translations: dict,
                                 model: str, reasoning_effort: str) -> str:
-    request = {"prompt": make_boundary_repair_prompt(boundary_repair_prompt_items(candidates, translations)),
-               "schema": boundary_repair_schema(), "model": model,
-               "reasoning_effort": reasoning_effort}
-    encoded = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return translation_batch.json_request_key(
+        make_boundary_repair_prompt(boundary_repair_prompt_items(candidates, translations)),
+        boundary_repair_schema(), model, reasoning_effort,
+    )
 
 
 def translate_boundary_sentence_repairs(
@@ -1693,7 +1634,7 @@ def translate_boundary_sentence_repairs(
     if not candidates:
         return {}
     schema_path = job_paths["boundary_schema_path"]
-    write_boundary_repair_schema(schema_path)
+    schema_path.write_text(json.dumps(boundary_repair_schema(), ensure_ascii=False, indent=2), encoding="utf-8")
     return translation_batch.execute_json_task(
         make_boundary_repair_prompt(boundary_repair_prompt_items(candidates, translations)),
         job_paths["job_dir"], "boundary-sentence-repair", schema_path,
@@ -1739,7 +1680,7 @@ def postprocess_cross_page_sentence_splits(
     repaired_translations = dict(translations)
     lines_by_page = bbox_lines_by_page(job_paths) if job_paths else {}
     selected_pages = mark_running_headers(selected_pages, lines_by_page)
-    candidates = detect_cross_page_sentence_splits(selected_pages, bbox_lines_by_page=lines_by_page)
+    candidates = detect_cross_page_sentence_splits(selected_pages, bbox_lines_by_page=lines_by_page, _headers_marked=True)
     repairs = {}
     request_key = boundary_repair_request_key(candidates, repaired_translations, model, reasoning_effort) if model else ""
     cached = load_boundary_repairs(job_paths)
@@ -1785,71 +1726,6 @@ def postprocess_cross_page_sentence_splits(
     return repaired_translations
 
 
-def page_image_path(page_num: int, job_paths) -> Path:
-    return job_paths["pages_dir"] / f"page-{page_num:03d}.png"
-
-
-def translated_page_path(page_num: int, job_paths) -> Path:
-    return job_paths["translated_pages_dir"] / f"page-{page_num:03d}.png"
-
-
-def sample_background(img: Image.Image, box):
-    x0, y0, x1, y1 = box
-    width, height = img.size
-    pad = 3
-    samples = []
-
-    def add_strip(xs, ys, xe, ye):
-        xs = max(0, min(width - 1, xs))
-        ys = max(0, min(height - 1, ys))
-        xe = max(0, min(width, xe))
-        ye = max(0, min(height, ye))
-        if xe <= xs or ye <= ys:
-            return
-        crop = img.crop((xs, ys, xe, ye)).convert("RGB")
-        pixels = list(crop.getdata())
-        samples.extend(pixels)
-
-    add_strip(x0 - pad, y0 - pad, x1 + pad, y0)
-    add_strip(x0 - pad, y1, x1 + pad, y1 + pad)
-    add_strip(x0 - pad, y0, x0, y1)
-    add_strip(x1, y0, x1 + pad, y1)
-    if not samples:
-        return (255, 255, 255)
-
-    bright = [p for p in samples if sum(p) >= 540]
-    target = bright or samples
-    return tuple(int(median(channel)) for channel in zip(*target))
-
-
-def raster_text_fill_for_background(bg) -> tuple[int, int, int, int]:
-    luminance = 0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2]
-    if luminance < 128:
-        return (245, 245, 245, 255)
-    return (32, 32, 32, 255)
-
-
-def draw_vertical(draw_img: Image.Image, text: str, box, fill_bg, fill_text, font_size=None):
-    x0, y0, x1, y1 = box
-    width = max(1, x1 - x0)
-    height = max(1, y1 - y0)
-    if font_size is None:
-        font_size, _ = fit_font_and_lines(text, height - 4, width - 4, vertical=True)
-    font = raster_image_font(font_size)
-    tmp = Image.new("RGBA", (height, width), fill_bg + (255,))
-    tdraw = ImageDraw.Draw(tmp)
-    bbox = tdraw.textbbox((0, 0), text, font=font)
-    tx = max(0, (height - (bbox[2] - bbox[0])) // 2)
-    ty = max(0, (width - (bbox[3] - bbox[1])) // 2)
-    if fill_text[0] > 180:
-        tdraw.text((tx, ty), text, font=font, fill=fill_text,
-                   stroke_width=1, stroke_fill=fill_text)
-    else:
-        tdraw.text((tx, ty), text, font=font, fill=fill_text)
-    rotated = tmp.rotate(90, expand=True)
-    draw_img.alpha_composite(rotated, (x0, y0))
-
-
 def translation_for_block(block, translations):
     """Select final translated text or an explicit source-text fallback, without repair."""
     translated = translations.get(block["id"])
@@ -1860,297 +1736,6 @@ def translation_for_block(block, translations):
     return block["text"]
 
 
-def build_render_boxes(blocks, translations, dpi: int, page_width: int, page_height: int, protected_boxes):
-    return _layout_build_render_boxes(
-        blocks,
-        translations,
-        dpi,
-        page_width,
-        page_height,
-        protected_boxes,
-        block_to_px_box=block_to_px_box,
-        translation_resolver=lambda block, texts: texts[block["id"]],
-    )
-
-
-def draw_block(
-    draw_img: Image.Image,
-    block,
-    translation: str,
-    dpi: int,
-    protected_boxes=None,
-    render_box=None,
-    planned_font_size=None,
-    planned_lines=None,
-    planned_vertical=None,
-    source_box=None,
-):
-    if render_box is not None:
-        if source_box is None:
-            source_box = block_to_px_box(block, dpi, draw_img.width, draw_img.height, pad=2)
-        # Clear the complete source text box when layout moves or clips the
-        # translated text. Protected image clips are restored after all text is
-        # drawn, so clipping this cleanup to protected boxes can leave source
-        # prose visible beside the translated paragraph.
-        if source_box is not None and tuple(source_box) != tuple(render_box):
-            sx0, sy0, sx1, sy1 = source_box
-            if sx1 > sx0 and sy1 > sy0:
-                source_bg = sample_background(draw_img.convert("RGB"), source_box)
-                source_rect = Image.new("RGBA", (sx1 - sx0, sy1 - sy0), source_bg + (255,))
-                draw_img.alpha_composite(source_rect, (sx0, sy0))
-    box = render_box or block_to_px_box(block, dpi, draw_img.width, draw_img.height, pad=2)
-    if render_box is None:
-        box = avoid_protected_boxes(box, protected_boxes)
-    if box is None:
-        return
-    x0, y0, x1, y1 = box
-    box = (x0, y0, x1, y1)
-    bg = sample_background(draw_img.convert("RGB"), box)
-    rect = Image.new("RGBA", (x1 - x0, y1 - y0), bg + (255,))
-    draw_img.alpha_composite(rect, (x0, y0))
-
-    width = max(10, x1 - x0 - 4)
-    height = max(10, y1 - y0 - 4)
-    vertical = (raster_text_should_render_vertical(block.get("text", ""), box)
-                if planned_vertical is None else planned_vertical)
-    fill_text = raster_text_fill_for_background(bg)
-    if vertical:
-        draw_vertical(draw_img, translation, box, bg, fill_text, font_size=planned_font_size)
-        return
-
-    if planned_font_size is None or planned_lines is None:
-        target_font_size = target_font_size_for_block(block, dpi, vertical=False)
-        font_size, lines = fit_font_and_lines(
-            translation, width, height, vertical=False, max_font_size=target_font_size,
-        )
-    else:
-        font_size, lines = planned_font_size, planned_lines
-    font = raster_image_font(font_size)
-    line_height = raster_line_height(font)
-    text_img = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
-    text_draw = ImageDraw.Draw(text_img)
-    y = 2
-    for line in lines:
-        if fill_text[0] > 180:
-            text_draw.text((2, y), line, font=font, fill=fill_text,
-                           stroke_width=1, stroke_fill=fill_text)
-        else:
-            text_draw.text((2, y), line, font=font, fill=fill_text)
-        y += line_height
-    draw_img.alpha_composite(text_img, (x0, y0))
-
-
-def build_raster_page_plan(page_num, blocks, translations, dpi, raster_size, page_size, *,
-                           output_page_num=None, source_analysis=None, bbox_lines=None):
-    """Plan each source component once, then freeze pixel geometry and wrapping."""
-    width, height = raster_size
-    if source_analysis is None:
-        source_analysis = build_translation_page_components(
-            page_num, blocks, page_size=page_size, bbox_lines=bbox_lines,
-        )
-    plan = PageRenderPlan(page_num=page_num, page_size=tuple(page_size),
-                          output_page_num=output_page_num, coordinate_space="pixels",
-                          raster_size=(width, height), components=list(source_analysis.components))
-    block_by_id = {block["id"]: block for block in blocks}
-    classes = source_analysis.classes
-    text_blocks = []
-    text_items = []
-    text_by_component = {}
-    for component in plan.components:
-        kind = component.component_kind
-        mixed = component_has_reason(component, ownership.REASON_MIXED_VISUAL_BODY_SPLIT)
-        source_blocks = [block_by_id[source_id] for source_id in component.source_ids]
-        if kind in {ownership.COMPONENT_KIND_PAGE_NUMBER, ownership.COMPONENT_KIND_DUPLICATE}:
-            classification = "page_number" if kind == ownership.COMPONENT_KIND_PAGE_NUMBER else "nested_duplicate"
-            for source_id in component.source_ids:
-                plan.coverage.append(CoverageSource(source_id, classification, skipped=True, component_id=component.component_id, component_kind=kind))
-            continue
-
-        if kind == ownership.COMPONENT_KIND_TRANSLATED_TEXT and mixed:
-            item = mixed_visual_body_component_render_item(component, translations, page_size, bbox_lines)
-            if item is None:
-                # Without a resolvable body fragment, preserve that fragment explicitly.
-                item = RenderItem("original_image_clip", list(component.source_ids), component.source_bbox,
-                                  fallback_reason="mixed_visual_body_original_image")
-        elif kind in {ownership.COMPONENT_KIND_VISUAL, ownership.COMPONENT_KIND_UNKNOWN,
-                      ownership.COMPONENT_KIND_SKIP}:
-            item = RenderItem("original_image_clip", list(component.source_ids),
-                              component.clip_bbox or component.source_bbox,
-                              fallback_reason=("visual_region" if kind == ownership.COMPONENT_KIND_VISUAL
-                                               else "preserved_source_image"))
-        else:
-            text = "\n".join(translation_for_block(block, translations) for block in source_blocks).strip()
-            if text:
-                fallback = ("" if all(translations.get(b["id"]) for b in source_blocks)
-                            else "missing_translation_original_text")
-                item = RenderItem("original_selectable_text" if fallback else "translated_text",
-                                  list(component.source_ids), component.source_bbox,
-                                  text=text, fallback_reason=fallback)
-            else:
-                item = RenderItem("original_image_clip", list(component.source_ids), component.source_bbox,
-                                  fallback_reason="preserved_source_image")
-
-        item.component_id = component.component_id
-        item.component_kind = kind
-        if item.kind == "original_image_clip":
-            # Source analysis has already selected the clip extent; do not expand it into nearby prose.
-            item.bbox = bbox_to_px_box(item.bbox, dpi, width, height, pad=0)
-        else:
-            x0, y0, x1, y1 = component.source_bbox
-            # Component IDs distinguish two fragments that share the same extracted source block.
-            block = dict(source_blocks[0], id=component.component_id,
-                         xMin=x0, yMin=y0, xMax=x1, yMax=y1)
-            if mixed:
-                block["text"] = item.text
-            item.raster_source_bbox = bbox_to_px_box(component.source_bbox, dpi, width, height,
-                                                     pad=0 if mixed else 2)
-            item.bbox = item.raster_source_bbox
-            text_blocks.append(block)
-            text_items.append(item)
-            text_by_component[component.component_id] = item.text
-        plan.items.append(item)
-        for source_id in component.source_ids:
-            plan.coverage.append(CoverageSource(source_id, "body" if mixed and kind == ownership.COMPONENT_KIND_TRANSLATED_TEXT
-                else classes.get(source_id, "unknown"), component_id=component.component_id, component_kind=kind))
-
-    render_boxes = build_render_boxes(text_blocks, text_by_component, dpi, width, height, plan.protected_boxes)
-    errors = []
-    for block, item in zip(text_blocks, text_items):
-        box = render_boxes.get(block["id"])
-        if box is None:
-            box = avoid_protected_boxes(item.raster_source_bbox, plan.protected_boxes)
-        if box is not None and item.layout_role == "mixed_visual_body":
-            # A split fragment fits inside its assigned region; growing into siblings would undo ownership.
-            box = bbox_intersection(box, item.raster_source_bbox)
-            if box is not None:
-                box = tuple(int(value) for value in box)
-        if box is None:
-            errors.append(f"page {page_num} component {item.component_id} has no raster text box")
-            continue
-        item.bbox = box
-        item.raster_vertical = raster_text_should_render_vertical(block.get("text", ""), box)
-        item.font_size, item.raster_lines = fit_font_and_lines(
-            item.text, max(10, box[2] - box[0] - 4), max(10, box[3] - box[1] - 4),
-            vertical=item.raster_vertical,
-            max_font_size=target_font_size_for_block(block, dpi, vertical=item.raster_vertical),
-        )
-    bind_plan_text_spans(plan, blocks, translations)
-    return plan, errors
-
-
-def validate_raster_page_plan(plan, blocks, initial_errors=None, translations=None):
-    errors = list(initial_errors or [])
-    errors.extend(validate_plan_coverage(plan.page_num, blocks, plan))
-    if plan.components:
-        # Components stay in source points; compare render layers in that same coordinate space.
-        sx = plan.page_size[0] / plan.raster_size[0]
-        sy = plan.page_size[1] / plan.raster_size[1]
-        point_items = [replace(item, bbox=(item.bbox[0] * sx, item.bbox[1] * sy,
-                                           item.bbox[2] * sx, item.bbox[3] * sy))
-                       for item in plan.items]
-        point_plan = replace(plan, items=point_items, coordinate_space="points")
-        plan.ownership_validation = render_plan.validate_plan_ownership(point_plan, blocks)
-        errors.extend(issue.message for issue in plan.ownership_validation.issues if issue.severity == "error")
-        # A shared source ID cannot hide a missing component of a mixed block.
-        for component in plan.components:
-            for source_id in component.source_ids:
-                entries = [entry for entry in plan.ledger
-                           if entry.component_id == component.component_id and entry.block_id == source_id]
-                if not entries:
-                    errors.append(f"page {plan.page_num} component {component.component_id} has no coverage entry for {source_id}")
-                for entry in entries:
-                    if entry.render_kind != "skip_explicitly" and not any(
-                        item.component_id == component.component_id and source_id in item.source_ids
-                        and item.kind == entry.render_kind for item in plan.items
-                    ):
-                        errors.append(f"page {plan.page_num} component {component.component_id} has no matching render item for {source_id}")
-    if translations is not None:
-        errors.extend(validate_plan_text_content(plan.page_num, blocks, translations, plan))
-    width, height = plan.raster_size
-    protected = [item for item in plan.items if item.kind == "original_image_clip"]
-    components_by_id = {component.component_id: component for component in plan.components}
-    for item in plan.items:
-        x0, y0, x1, y1 = item.bbox
-        if x0 < 0 or y0 < 0 or x1 > width or y1 > height or x1 <= x0 or y1 <= y0:
-            errors.append(f"page {plan.page_num} item {item.source_ids} outside raster bounds")
-        if item.kind not in ownership.TEXT_RENDER_KINDS:
-            continue
-        component = components_by_id.get(item.component_id)
-        if component is not None:
-            erase_box = item.raster_source_bbox
-            source = component.source_bbox
-            # Allow pixel rounding and the normal text cleanup padding, but never a whole mixed block.
-            pad = 1 if component_has_reason(component, ownership.REASON_MIXED_VISUAL_BODY_SPLIT) else 3
-            if (erase_box is None or erase_box[0] < max(0, source[0] / sx - pad)
-                    or erase_box[1] < max(0, source[1] / sy - pad)
-                    or erase_box[2] > min(width, source[2] / sx + pad)
-                    or erase_box[3] > min(height, source[3] / sy + pad)
-                    or erase_box[2] <= erase_box[0] or erase_box[3] <= erase_box[1]):
-                errors.append(f"page {plan.page_num} component {component.component_id} has invalid raster erase box")
-        if compact_duplicate_text("".join(item.raster_lines)) != compact_duplicate_text(item.text):
-            errors.append(f"page {plan.page_num} block {item.source_ids} raster lines omit or reorder text")
-        if item.font_size is None:
-            errors.append(f"page {plan.page_num} component {item.component_id} has no raster font plan")
-            continue
-        font = raster_image_font(int(item.font_size))
-        for clip in protected:
-            overlap = bbox_overlap_area(item.bbox, clip.bbox)
-            if overlap > min(bbox_area(item.bbox), bbox_area(clip.bbox)) * 0.01:
-                errors.append(f"page {plan.page_num} block {item.source_ids} overlaps protected raster clip")
-        if item.raster_vertical:
-            text_box = ImageDraw.Draw(Image.new("RGB", (1, 1))).textbbox((0, 0), item.text, font=font)
-            if text_box[2] - text_box[0] > y1 - y0 or text_box[3] - text_box[1] > x1 - x0:
-                errors.append(f"page {plan.page_num} block {item.source_ids} does not fit raster box")
-        else:
-            text_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-            if (raster_line_height(font) * len(item.raster_lines) > max(0, y1 - y0 - 4)
-                    or any(text_draw.textlength(line, font=font) > x1 - x0 - 4
-                           for line in item.raster_lines)):
-                errors.append(f"page {plan.page_num} block {item.source_ids} does not fit raster box")
-    return {"checks_performed": (["ownership", "component_coverage"] if plan.components else []) +
-                                ["coverage", "text_content", "raster_bounds",
-                                 "raster_text_fit", "raster_protection"] +
-                                (["raster_source_cleanup"] if plan.components else []),
-            "errors": errors}, errors
-
-
-def render_pages(pages, translations, dpi: int, job_paths, page_sizes=None, source_analysis_by_page=None):
-    plans = []
-    lines_by_page = bbox_lines_by_page(job_paths)
-    for output_page_num, (page_num, blocks) in enumerate(pages, start=1):
-        with Image.open(page_image_path(page_num, job_paths)) as source_img:
-            raster_size = source_img.size
-        page_size = page_sizes[output_page_num - 1] if page_sizes else (
-            raster_size[0] * 72 / dpi, raster_size[1] * 72 / dpi)
-        plan, initial_errors = build_raster_page_plan(
-            page_num, blocks, translations, dpi, raster_size, page_size,
-            output_page_num=output_page_num,
-            source_analysis=None if source_analysis_by_page is None else source_analysis_by_page[page_num],
-            bbox_lines=lines_by_page.get(page_num),
-        )
-        validation, errors = validate_raster_page_plan(plan, blocks, initial_errors, translations)
-        if errors:
-            try_write_render_plan_artifact(plan, validation, job_paths)
-            raise RuntimeError("\n".join(errors[:20]))
-        write_render_plan_artifact(plan, validation, job_paths)
-        plans.append(plan)
-    for plan in plans:
-        source_img = Image.open(page_image_path(plan.page_num, job_paths)).convert("RGBA")
-        img = source_img.copy()
-        for item in plan.items:
-            if item.kind not in ownership.TEXT_RENDER_KINDS:
-                continue
-            draw_block(img, {}, item.text, dpi, source_box=item.raster_source_bbox,
-                       render_box=item.bbox, planned_font_size=int(item.font_size),
-                       planned_lines=item.raster_lines, planned_vertical=item.raster_vertical)
-        for item in plan.items:
-            if item.kind == "original_image_clip":
-                x0, y0, x1, y1 = item.bbox
-                img.alpha_composite(source_img.crop(item.bbox), (x0, y0))
-        img.save(translated_page_path(plan.page_num, job_paths))
-    return plans
-
-
 def compact_duplicate_text(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "", normalize_text(text)).lower()
 
@@ -2158,7 +1743,8 @@ def compact_duplicate_text(text: str) -> str:
 def nested_duplicate_block_ids(blocks) -> set[str]:
     skipped = set()
     for block in blocks:
-        block_area = block_area_pt(block)
+        block_box = block_bbox(block)
+        block_area = bbox_area(block_box)
         if block_area <= 0:
             continue
         block_compact = compact_duplicate_text(block.get("text", ""))
@@ -2167,10 +1753,10 @@ def nested_duplicate_block_ids(blocks) -> set[str]:
         for other in blocks:
             if other["id"] == block["id"]:
                 continue
-            other_area = block_area_pt(other)
-            if other_area <= block_area * 2.5:
+            other_box = block_bbox(other)
+            if bbox_area(other_box) <= block_area * 2.5:
                 continue
-            if block_overlap_area_pt(block, other) / block_area < 0.85:
+            if bbox_overlap_area(block_box, other_box) / block_area < 0.85:
                 continue
             other_compact = compact_duplicate_text(other.get("text", ""))
             if block_compact and block_compact in other_compact:
@@ -2188,13 +1774,14 @@ def contained_standalone_label_ids(blocks, classes) -> set[str]:
             continue
         block_box = block_bbox(block)
         center = bbox_center(block_box)
-        block_area = block_area_pt(block)
+        block_area = bbox_area(block_box)
         for other in blocks:
             if other["id"] == block["id"] or classes.get(other["id"]) not in NORMAL_TRANSLATED_CLASSES:
                 continue
-            if block_area_pt(other) < max(1.0, block_area) * 8.0:
+            other_box = block_bbox(other)
+            if bbox_area(other_box) < max(1.0, block_area) * 8.0:
                 continue
-            if bbox_contains_point(block_bbox(other), center):
+            if bbox_contains_point(other_box, center):
                 skipped.add(block["id"])
                 break
     return skipped
@@ -2274,27 +1861,22 @@ def build_heuristic_toc(selected_pages, translations):
             blocks,
             key=lambda item: (item.get("block_index", 0), item["yMin"], item["xMin"]),
         )
+        pairs_by_number_id = {
+            number_block["id"]: (title_block, number_text)
+            for number_block, title_block, number_text in standalone_heading_number_pairs(sorted_blocks)
+        }
         skip_ids = set()
-        for idx, block in enumerate(sorted_blocks):
+        for block in sorted_blocks:
             if block["id"] in skip_ids or should_preserve_as_image(block):
                 continue
             if block["yMin"] > page_bottom - HEURISTIC_HEADING_BOTTOM_MARGIN_PT:
                 continue
 
-            numbered = STANDALONE_HEADING_NUMBER_RE.fullmatch(short_heading_text(block.get("text", "")))
-            if numbered:
-                number_text = numbered.group(0).rstrip(".")
+            pair = pairs_by_number_id.get(block["id"])
+            if pair is not None:
+                other, number_text = pair
                 number_parts = [int(part) for part in number_text.split(".") if part.isdigit()]
-                if not number_parts or number_parts[0] > 20 or any(part > 20 for part in number_parts[1:]):
-                    continue
-                for other in sorted_blocks[idx + 1 : idx + 5]:
-                    if should_preserve_as_image(other):
-                        continue
-                    if not same_heading_line(block, other):
-                        continue
-                    other_text = short_heading_text(other.get("text", ""))
-                    if not other_text or not starts_like_source_heading(other_text) or other_text.endswith("."):
-                        continue
+                if number_parts and number_parts[0] <= 20 and all(part <= 20 for part in number_parts[1:]):
                     level = min(4, number_text.count(".") + 1)
                     title = translated_heading_title([block, other], translations)
                     key = (level, output_page_num, normalize_outline_match_text(title))
@@ -2302,7 +1884,6 @@ def build_heuristic_toc(selected_pages, translations):
                         toc.append([level, title, output_page_num])
                         seen.add(key)
                     skip_ids.add(other["id"])
-                    break
                 continue
 
             heading = heuristic_heading_from_block(block)
@@ -2440,12 +2021,7 @@ def reference_line_render_items(blocks, bbox_lines, page_size, classes: dict[str
         if is_journal_footer_text(text):
             continue
         x0, y0, x1, y1 = line["bbox"]
-        bbox = (
-            max(0.0, x0),
-            max(0.0, y0),
-            min(width, x1 + 2.0),
-            min(height, y1 + 2.0),
-        )
+        bbox = clamp_bbox((x0, y0, x1 + 2.0, y1 + 2.0), (width, height))
         if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
             continue
         font_size = DOCUMENT_STYLES["reference"].font_size
@@ -2476,18 +2052,12 @@ def reference_coverage_entry(block) -> CoverageSource:
 
 def adjusted_render_bbox(block, classification: str, page_size) -> tuple[float, float, float, float]:
     x0, y0, x1, y1 = block_bbox(block)
-    page_width, page_height = page_size
     if classification == "heading":
         y1 = max(y1, y0 + 18.0)
         x1 = max(x1, x0 + 140.0)
     elif classification == "title":
         y1 = max(y1, y0 + 22.0)
-    return (
-        max(0.0, x0),
-        max(0.0, y0),
-        min(page_width, x1),
-        min(page_height, y1),
-    )
+    return clamp_bbox((x0, y0, x1, y1), page_size)
 
 
 def matching_line_bboxes_for_block(block, bbox_lines) -> list[tuple[float, float, float, float]]:
@@ -2515,13 +2085,7 @@ def refined_text_bbox_from_lines(block, bbox, bbox_lines, page_size) -> tuple[fl
     if not matches:
         return bbox
     matched = bbox_union(matches)
-    page_width, page_height = page_size
-    return (
-        max(0.0, matched[0]),
-        max(0.0, y0),
-        min(page_width, max(x1, matched[2] + 2.0)),
-        min(page_height, y1),
-    )
+    return clamp_bbox((matched[0], y0, max(x1, matched[2] + 2.0), y1), page_size)
 
 
 def standalone_heading_pair_bbox(number_block, title_block, page_size, style_name: str):
@@ -2797,7 +2361,7 @@ def bbox_line_rows_for_block(block, bbox_lines: list[dict]) -> list[dict]:
         if line.get("page") != block.get("page"):
             continue
         line_box = line["bbox"]
-        if not bbox_contains_point(block_box, bbox_center(line_box)) and not bbox_intersects(block_box, line_box):
+        if not bbox_intersects(block_box, line_box):
             continue
         fragments.append(line)
     return merge_bbox_line_fragments(fragments, tolerance=2.0, keep_empty=True)
@@ -2820,7 +2384,7 @@ def source_body_row_is_noise(block, row: dict) -> bool:
     return False
 
 
-def source_paragraph_boxes_for_block(block, bbox, bbox_lines: list[dict]) -> list[tuple[float, float, float, float]]:
+def source_paragraph_boxes_for_block(block, bbox, bbox_lines: list[dict], page_size=(10_000, 10_000)) -> list[tuple[float, float, float, float]]:
     rows = [row for row in bbox_line_rows_for_block(block, bbox_lines) if not source_body_row_is_noise(block, row)]
     if len(rows) < 4:
         return []
@@ -2867,7 +2431,7 @@ def source_paragraph_boxes_for_block(block, bbox, bbox_lines: list[dict]) -> lis
             y1 = group_box[3] + typical_line_height * 1.25
         if y1 <= y0 + BODY_FONT_SIZE:
             y1 = min(bbox[3], y0 + BODY_FONT_SIZE * 2.0)
-        boxes.append(clamp_bbox((bbox[0], y0, bbox[2], y1), (10_000, 10_000)))
+        boxes.append(clamp_bbox((bbox[0], y0, bbox[2], y1), page_size))
     return boxes
 
 
@@ -2920,7 +2484,7 @@ def source_paragraph_render_items(
         return []
     if block["yMax"] - block["yMin"] < 120.0:
         return []
-    boxes = source_paragraph_boxes_for_block(block, bbox, bbox_lines)
+    boxes = source_paragraph_boxes_for_block(block, bbox, bbox_lines, page_size)
     if len(boxes) < 2:
         return []
     if len(paragraphs) > len(boxes):
@@ -2950,15 +2514,6 @@ def source_paragraph_render_items(
     return items
 
 
-def translated_lines_with_embedded_headings(text: str) -> list[str]:
-    lines = [line.strip() for line in text.split("\n") if line.strip()]
-    if not lines:
-        return []
-    if not any(render_line_is_standalone_heading(line) for line in lines[1:]):
-        return []
-    return lines
-
-
 def approximate_line_box(bbox, line_index: int, line_count: int) -> tuple[float, float, float, float]:
     line_count = max(1, line_count)
     x0, y0, x1, y1 = bbox
@@ -2969,13 +2524,7 @@ def approximate_line_box(bbox, line_index: int, line_count: int) -> tuple[float,
 def heading_box_from_row(row_box, page_size, style: TextStyle) -> tuple[float, float, float, float]:
     min_height = style.font_size * style.line_height_factor + 0.5
     x0, y0, x1, y1 = row_box
-    box = (
-        max(0.0, x0),
-        max(0.0, y0 - 1.0),
-        min(page_size[0], max(x1 + 2.0, x0 + 140.0)),
-        min(page_size[1], max(y1 + 2.0, y0 - 1.0 + min_height)),
-    )
-    return box
+    return clamp_bbox((x0, y0 - 1.0, max(x1 + 2.0, x0 + 140.0), max(y1 + 2.0, y0 - 1.0 + min_height)), page_size)
 
 
 def embedded_heading_render_items(
@@ -2985,9 +2534,7 @@ def embedded_heading_render_items(
     page_size,
     bbox_lines: list[dict],
 ) -> list[RenderItem]:
-    lines = translated_lines_with_embedded_headings(translated)
-    if not lines:
-        return []
+    lines = [line.strip() for line in translated.split("\n") if line.strip()]
     heading_indices = [idx for idx, line in enumerate(lines) if idx > 0 and render_line_is_standalone_heading(line)]
     if not heading_indices:
         return []
@@ -3098,23 +2645,22 @@ def split_leading_continuation_before_numbered_enum(text: str) -> tuple[str, str
     return leading, rest
 
 
-def previous_body_item_in_same_lane(plan: PageRenderPlan, item_idx: int) -> RenderItem | None:
-    classes = ledger_classifications(plan)
+def previous_body_item_in_same_lane(
+    plan: PageRenderPlan, item_idx: int, classes: dict[str, str] | None = None,
+) -> RenderItem | None:
+    if classes is None:
+        classes = ledger_classifications(plan)
     item = plan.items[item_idx]
-    candidates = []
-    for idx, other in enumerate(plan.items):
-        if idx == item_idx or not item_can_repair_body_text(other, classes):
-            continue
-        if other.bbox[1] >= item.bbox[1]:
-            continue
-        if horizontal_overlap(other.bbox, item.bbox) < min(other.bbox[2] - other.bbox[0], item.bbox[2] - item.bbox[0]) * 0.45:
-            continue
-        if item.bbox[1] - other.bbox[3] > 90.0:
-            continue
-        candidates.append(other)
-    if not candidates:
-        return None
-    return max(candidates, key=lambda candidate: candidate.bbox[1])
+    candidates = [
+        other
+        for idx, other in enumerate(plan.items)
+        if idx != item_idx
+        and item_can_repair_body_text(other, classes)
+        and other.bbox[1] < item.bbox[1]
+        and same_body_lane(other, item)
+        and item.bbox[1] - other.bbox[3] <= 90.0
+    ]
+    return max(candidates, key=lambda candidate: candidate.bbox[1]) if candidates else None
 
 
 def move_leading_enum_continuations_to_previous_items(plan: PageRenderPlan) -> None:
@@ -3129,7 +2675,7 @@ def move_leading_enum_continuations_to_previous_items(plan: PageRenderPlan) -> N
         split = split_leading_continuation_before_numbered_enum(item.text)
         if split is None:
             continue
-        previous = previous_body_item_in_same_lane(plan, idx)
+        previous = previous_body_item_in_same_lane(plan, idx, classes)
         if previous is None or previous.kind != item.kind or not re.search(r"\(\d{1,2}\)", previous.text):
             continue
         leading, rest = split
@@ -3246,8 +2792,12 @@ def short_fragment_absorption_target(
     source_block,
     blocks,
     bbox_lines: list[dict] | None,
+    *,
+    classes: dict[str, str] | None = None,
+    previous: RenderItem | None = None,
 ) -> RenderItem | None:
-    classes = ledger_classifications(plan)
+    if classes is None:
+        classes = ledger_classifications(plan)
     item = plan.items[item_idx]
     previous_id, next_id = neighboring_source_ids(blocks, source_block["id"])
     neighbor_ids = {source_id for source_id in (previous_id, next_id) if source_id}
@@ -3273,7 +2823,8 @@ def short_fragment_absorption_target(
     if candidates:
         return min(candidates, key=lambda candidate: candidate[0])[1]
 
-    previous = previous_body_item_in_same_lane(plan, item_idx)
+    if previous is None:
+        previous = previous_body_item_in_same_lane(plan, item_idx, classes)
     if previous is not None and set(previous.source_ids) & neighbor_ids and item.bbox[1] - previous.bbox[3] <= 48.0:
         return previous
     return None
@@ -3292,11 +2843,13 @@ def drop_redundant_short_body_fragments(plan: PageRenderPlan, blocks, bbox_lines
         compact = compact_duplicate_text(item.text)
         if not compact or len(compact) > 8 or re.search(r"[A-Za-z0-9]", compact):
             continue
-        previous = previous_body_item_in_same_lane(plan, idx)
+        previous = previous_body_item_in_same_lane(plan, idx, classes)
         if previous is not None and item.bbox[1] - previous.bbox[3] <= 36.0 and compact in compact_duplicate_text(previous.text):
             target = previous
         else:
-            target = short_fragment_absorption_target(plan, idx, source_block, blocks, bbox_lines)
+            target = short_fragment_absorption_target(
+                plan, idx, source_block, blocks, bbox_lines, classes=classes, previous=previous,
+            )
         if target is None:
             continue
         target.text = merge_short_fragment_text(target.text, item.text)
@@ -3689,7 +3242,6 @@ def _arranged_page_plan(
     block_by_id = {block["id"]: block for block in blocks}
     visual_ids = {source_id for region in visual_regions for source_id in region["source_ids"]}
     components_by_source_id = ownership.components_by_source_id(plan.components)
-    component_by_source_id = ownership.component_by_source_id(plan.components)
     visual_component_ids = visual_source_ids_from_components(plan.components)
     heading_pairs = standalone_heading_number_pairs(blocks, classes)
     callout_roles = callout_text_roles(blocks)
@@ -3845,8 +3397,8 @@ def _arranged_page_plan(
         bbox = adjusted_render_bbox(block, classification, page_size)
         if classification in {"body", "heading", "title", "reference"}:
             bbox = refined_text_bbox_from_lines(block, bbox, bbox_lines or [], page_size)
-        component = component_by_source_id.get(block["id"])
-        if component is not None and component.component_kind == ownership.COMPONENT_KIND_DUPLICATE:
+        if any(component.component_kind == ownership.COMPONENT_KIND_DUPLICATE
+               for component in components_by_source_id.get(block["id"], ())):
             plan.coverage.append(CoverageSource(block["id"], "nested_duplicate", skipped=True))
             continue
         if classification == "journal_footer":
@@ -3921,56 +3473,33 @@ def _arranged_page_plan(
                 and block["id"] in translations
                 and not translation_appears_untranslated(text, translated)
             ):
-                title_metadata_items = first_page_title_metadata_render_items(block, translated, bbox, page_size)
-                if title_metadata_items:
-                    plan.items.extend(title_metadata_items)
-                    plan.coverage.append(
-                        CoverageSource(block["id"], classification)
-                    )
-                    continue
-                embedded_heading_items = embedded_heading_render_items(
-                    block,
-                    translated,
-                    bbox,
-                    page_size,
-                    bbox_lines or [],
-                )
-                if embedded_heading_items:
-                    plan.items.extend(embedded_heading_items)
-                    plan.coverage.append(
-                        CoverageSource(block["id"], classification)
-                    )
-                    continue
-                paragraph_items = []
-                if style_name == "body":
-                    paragraph_items = source_paragraph_render_items(
-                        block,
-                        translated,
-                        bbox,
-                        page_size,
-                        bbox_lines or [],
-                        plan.protected_boxes,
-                    )
-                if paragraph_items:
-                    plan.items.extend(paragraph_items)
-                    plan.coverage.append(
-                        CoverageSource(block["id"], classification)
-                    )
-                    continue
-                plan.items.append(
-                    RenderItem(
-                        "translated_text",
-                        [block["id"]],
-                        bbox,
-                        text=translated,
-                        font_size=font_size,
-                        style_name=style_name,
-                        fallback_reason=font_reason,
-                        layout_role="callout" if callout_role else "normal",
-                        font_policy=font_policy,
+                split_items = (
+                    first_page_title_metadata_render_items(block, translated, bbox, page_size)
+                    or embedded_heading_render_items(block, translated, bbox, page_size, bbox_lines or [])
+                    or (
+                        source_paragraph_render_items(
+                            block, translated, bbox, page_size, bbox_lines or [], plan.protected_boxes,
+                        )
+                        if style_name == "body"
+                        else []
                     )
                 )
-                plan.coverage.append(CoverageSource(block["id"], classification))
+                if split_items:
+                    plan.items.extend(split_items)
+                else:
+                    plan.items.append(
+                        RenderItem(
+                            "translated_text",
+                            [block["id"]],
+                            bbox,
+                            text=translated,
+                            font_size=font_size,
+                            style_name=style_name,
+                            fallback_reason=font_reason,
+                            layout_role="callout" if callout_role else "normal",
+                            font_policy=font_policy,
+                        )
+                    )
             elif translated and block["id"] in translations:
                 plan.items.append(
                     RenderItem(
@@ -3983,9 +3512,6 @@ def _arranged_page_plan(
                         fallback_reason="untranslated_fallback_original",
                     )
                 )
-                plan.coverage.append(
-                    CoverageSource(block["id"], classification)
-                )
             elif block.get("preserve_image") and not is_body_enumeration_line(text):
                 plan.items.append(
                     RenderItem(
@@ -3994,9 +3520,6 @@ def _arranged_page_plan(
                         bbox,
                         fallback_reason="missing_translation_preserve_image",
                     )
-                )
-                plan.coverage.append(
-                    CoverageSource(block["id"], classification)
                 )
             else:
                 plan.items.append(
@@ -4010,9 +3533,7 @@ def _arranged_page_plan(
                         fallback_reason="missing_translation",
                     )
                 )
-                plan.coverage.append(
-                    CoverageSource(block["id"], classification)
-                )
+            plan.coverage.append(CoverageSource(block["id"], classification))
             continue
         plan.items.append(RenderItem("original_image_clip", [block["id"]], bbox, fallback_reason="unknown_classification"))
         plan.coverage.append(CoverageSource(block["id"], classification))
@@ -4418,6 +3939,7 @@ def dense_visual_body_row_can_use_compact_font(
     plan: PageRenderPlan,
     page_size,
     fitz,
+    classes: dict[str, str] | None = None,
 ) -> bool:
     if item.kind != "translated_text" or item.style_name != "body" or len(item.source_ids) != 1:
         return False
@@ -4425,7 +3947,8 @@ def dense_visual_body_row_can_use_compact_font(
         return False
     if item.bbox[3] - item.bbox[1] > DENSE_VISUAL_BODY_ROW_MAX_HEIGHT_PT:
         return False
-    classes = ledger_classifications(plan)
+    if classes is None:
+        classes = ledger_classifications(plan)
     if item_classifications(item, classes) != {"body"}:
         return False
     fit, required, _available = text_item_fit_metrics(item, fitz)
@@ -4446,8 +3969,9 @@ def fit_dense_visual_body_rows(plan: PageRenderPlan, page_size, fitz=None) -> No
     """Use explicit compact body text only for dense rows pinned between visual clips."""
     if fitz is None:
         fitz = load_fitz()
+    classes = ledger_classifications(plan)
     for item in plan.items:
-        if not dense_visual_body_row_can_use_compact_font(item, plan, page_size, fitz):
+        if not dense_visual_body_row_can_use_compact_font(item, plan, page_size, fitz, classes=classes):
             continue
         compact_font_size = compact_font_size_for_text_item(item, fitz, max_font_size=BODY_FONT_SIZE)
         if compact_font_size is None:
@@ -4719,7 +4243,7 @@ def block_is_dense_nonprose_image_fallback(block) -> bool:
     height = block["yMax"] - block["yMin"]
     if should_preserve_first_page_metadata_as_image(block):
         return True
-    if starts_reference_item(text) or contains_reference_item(text):
+    if starts_reference_item(text) or looks_like_reference_item(text):
         return True
     if should_preserve_as_image(block):
         return True
@@ -4761,12 +4285,10 @@ def unfit_text_item_should_be_image(
     if reference_source_ids and any(source_id in reference_source_ids for source_id in item.source_ids):
         return False
     style_name = render_text_style_name(item)
-    if style_name not in {"body", "reference", "heading", "subheading"}:
+    if style_name not in {"body", "heading", "subheading"}:
         return False
     fit, required, available = text_item_fit_metrics(item, fitz)
     if fit is not None:
-        return False
-    if style_name == "reference":
         return False
     source_blocks = [blocks_by_id[source_id] for source_id in item.source_ids if source_id in blocks_by_id]
     if not source_blocks:
@@ -4879,9 +4401,9 @@ def write_vector_pdf(pdf_path: Path, pdf_output: Path, selected_pages, translati
                      job_paths=None, source_analysis_by_page=None) -> DocumentRenderResult:
     fitz = load_fitz()
     with fitz.open(pdf_path) as src_doc, fitz.open() as out_doc:
-        if source_analysis_by_page is None:
-            selected_pages = mark_running_headers(selected_pages, bbox_lines_by_page(job_paths))
         lines_by_page = bbox_lines_by_page(job_paths)
+        if source_analysis_by_page is None:
+            selected_pages = mark_running_headers(selected_pages, lines_by_page)
         total_pages = len(selected_pages)
         in_reference_section = False
         plans = []
@@ -4933,20 +4455,10 @@ def write_vector_pdf(pdf_path: Path, pdf_output: Path, selected_pages, translati
 
 
 def render_translated_pdf(
-    pdf_path: Path, pdf_output: Path, selected_pages, translations, page_size,
-    dpi: int, job_paths, *, render_mode: str, source_analysis_by_page=None,
+    pdf_path: Path, pdf_output: Path, selected_pages, translations,
+    dpi: int, job_paths, *, source_analysis_by_page=None,
 ) -> DocumentRenderResult:
     """Render final translations; model execution and sentence repairs belong to translation."""
-    if render_mode == "raster":
-        with load_fitz().open(pdf_path) as source_doc:
-            page_sizes = [(source_doc[page_num - 1].rect.width, source_doc[page_num - 1].rect.height)
-                          for page_num, _ in selected_pages]
-        plans = render_pages(selected_pages, translations, dpi, job_paths,
-                             page_sizes=page_sizes, source_analysis_by_page=source_analysis_by_page)
-        render_pdf.write_raster_pdf(
-            pdf_output, [translated_page_path(idx, job_paths) for idx, _ in selected_pages], page_sizes,
-        )
-        return DocumentRenderResult(plans, translations)
     return write_vector_pdf(
         pdf_path, pdf_output, selected_pages, translations, dpi, job_paths=job_paths,
         source_analysis_by_page=source_analysis_by_page,
@@ -4954,11 +4466,11 @@ def render_translated_pdf(
 
 
 def get_pdf_page_size(pdf_path: Path):
-    proc = run(["pdfinfo", str(pdf_path)], check=True)
-    match = re.search(r"Page size:\s*([0-9.]+)\s+x\s+([0-9.]+)\s+pts", proc.stdout)
-    if not match:
-        raise RuntimeError(f"unable to parse page size from pdfinfo for {pdf_path}")
-    return float(match.group(1)), float(match.group(2))
+    with load_fitz().open(pdf_path) as doc:
+        if doc.page_count == 0:
+            raise RuntimeError(f"PDF has no pages: {pdf_path}")
+        rect = doc[0].rect
+        return float(rect.width), float(rect.height)
 
 
 
@@ -4992,10 +4504,13 @@ def source_blocks_by_page(selected_pages) -> dict[int, list[dict]]:
 
 
 
-def visual_qa_summary_from_report(report_json_path: Path) -> dict:
-    try:
-        payload = json.loads(Path(report_json_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+def visual_qa_summary_from_payload(payload: dict | None, report_json_path: Path | None = None) -> dict:
+    if payload is None and report_json_path is not None:
+        try:
+            payload = json.loads(Path(report_json_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = None
+    if not isinstance(payload, dict):
         return {
             "visual_checked_pages": [],
             "visual_highest_severity": "unknown",
@@ -5023,7 +4538,6 @@ def visual_qa_summary_from_report(report_json_path: Path) -> dict:
     }
 
 
-
 def run_visual_qa_for_job(
     selected_pages,
     job_paths,
@@ -5041,7 +4555,6 @@ def run_visual_qa_for_job(
         source_png_paths=source_png_paths_for_pages(selected_pages, job_paths),
         source_blocks_by_page=source_blocks_by_page(selected_pages),
         page_size=page_size,
-        strict_body_flow=bool(getattr(options, "strict_body_flow", False)),
     )
     return {
         "visual_issue_count": report.issue_count,
@@ -5049,7 +4562,7 @@ def run_visual_qa_for_job(
         "visual_warning_count": report.warning_count,
         "visual_report_json": str(report.json_path),
         "visual_report_md": str(report.markdown_path),
-        **visual_qa_summary_from_report(report.json_path),
+        **visual_qa_summary_from_payload(report.payload, report.json_path),
     }
 
 
@@ -5089,7 +4602,6 @@ def write_deterministic_quality_report(
 
 def run_qa_for_job(
     selected_pages,
-    translations: dict[str, str],
     job_paths,
     page_size,
     options,
@@ -5105,26 +4617,12 @@ def run_qa_for_job(
     }
     if render_result is None:
         raise ValueError("QA requires the actual render result")
-    if getattr(options, "render_mode", "vector") == "vector":
-        checks_performed = ["coverage", "text_content", "layout", "translation_quality", "image_clip_content",
-                            "vector_text_fit", "footer_consistency"]
-        translations = render_result.translations
-        deterministic_issues = validate_document_quality(
-            selected_pages, translations, render_result.plans, job_paths=job_paths,
-        )
-    else:
-        checks_performed = ["coverage", "text_content", "raster_bounds", "raster_text_fit",
-                            "raster_protection", "translation_quality"]
-        translations = render_result.translations
-        if len(render_result.plans) != len(selected_pages):
-            raise ValueError("raster QA requires the actual raster plans")
-        deterministic_issues = []
-        for (page_num, blocks), plan in zip(selected_pages, render_result.plans):
-            if plan.page_num != page_num or plan.coordinate_space != "pixels":
-                raise ValueError("raster QA received a plan for another page or coordinate space")
-            _, issues = validate_raster_page_plan(plan, blocks, translations=translations)
-            deterministic_issues.extend(issues)
-            deterministic_issues.extend(validate_plan_translation_quality(page_num, blocks, translations, plan))
+    checks_performed = ["coverage", "text_content", "layout", "translation_quality", "image_clip_content",
+                        "vector_text_fit", "footer_consistency"]
+    translations = render_result.translations
+    deterministic_issues = validate_document_quality(
+        selected_pages, translations, render_result.plans, job_paths=job_paths,
+    )
     plan_artifact_paths = render_plan_artifact_paths(selected_pages, job_paths)
     write_deterministic_quality_report(
         deterministic_issues,
@@ -5146,7 +4644,7 @@ def run_qa_for_job(
     failures = []
     # Independent checks finish before applying acceptance policy. In particular,
     # an unavailable model cannot prevent the deterministic visual report.
-    if output_pdf_path is not None and getattr(options, "render_mode", "vector") == "vector":
+    if output_pdf_path is not None:
         try:
             result.update(run_visual_qa_for_job(
                 selected_pages, job_paths, page_size, options, output_pdf_path,
@@ -5202,9 +4700,7 @@ class DocumentOptions:
     page_end: int = 0
     force_ocr: bool = False
     refresh_source: bool = False
-    render_mode: str = "vector"
     batch_chars: int = 10000
-    batch_scope: str = "page"
     page_workers: int = 1
     retranslate: bool = False
     model: str = "gpt-5.5"
@@ -5216,7 +4712,6 @@ class DocumentOptions:
     qa_sample_size: int = 100
     qa_batch_chars: int = 7000
     strict_qa: bool = False
-    strict_body_flow: bool = False
 
 
 def translate_pages(selected_pages, page_size, job_paths, options: DocumentOptions,
@@ -5228,7 +4723,7 @@ def translate_pages(selected_pages, page_size, job_paths, options: DocumentOptio
     """
     batches = build_translation_batches(
         selected_pages, options.batch_chars, page_size=page_size, job_paths=job_paths,
-        batch_scope=options.batch_scope, source_analysis_by_page=source_analysis_by_page,
+        source_analysis_by_page=source_analysis_by_page,
     )
     translated_blocks = len({item["id"] for batch in batches for item in batch.items})
     translations = translation_batch.run_batches(
@@ -5290,9 +4785,8 @@ def translate_document(pdf_path: Path, output_path: Path, options: DocumentOptio
     )
 
     render_result = render_translated_pdf(
-        pdf_path, output_path, selected_pages, translations, pdf_size_pt, options.dpi,
-        job_paths, render_mode=options.render_mode,
-        source_analysis_by_page=source_analysis_by_page,
+        pdf_path, output_path, selected_pages, translations, options.dpi,
+        job_paths, source_analysis_by_page=source_analysis_by_page,
     )
     translations = render_result.translations
 
@@ -5308,7 +4802,6 @@ def translate_document(pdf_path: Path, output_path: Path, options: DocumentOptio
     if options.qa:
         result["qa"] = run_qa_for_job(
             selected_pages,
-            translations,
             job_paths,
             pdf_size_pt,
             options,

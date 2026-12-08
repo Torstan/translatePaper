@@ -127,7 +127,6 @@ def main():
     parser.add_argument("--retranslate", action="store_true")
     parser.add_argument("--refresh-source", action="store_true")
     parser.add_argument("--force-ocr", action="store_true")
-    parser.add_argument("--render-mode", choices=["vector", "raster"], default="vector")
     parser.add_argument("--no-qa", dest="qa", action="store_false")
     parser.add_argument("--qa-mode", choices=["all", "sample"], default="sample")
     parser.add_argument("--qa-sample-size", type=int, default=100)
@@ -146,7 +145,7 @@ def main():
 
     options = pipeline.DocumentOptions(
         dpi=args.dpi, page_start=args.page_start, page_end=args.page_end,
-        force_ocr=args.force_ocr, refresh_source=args.refresh_source, render_mode=args.render_mode,
+        force_ocr=args.force_ocr, refresh_source=args.refresh_source,
         batch_chars=args.batch_chars, page_workers=args.page_workers,
         retranslate=args.retranslate,
         model=args.model, reasoning_effort=args.reasoning_effort, retries=args.retries,

@@ -3,15 +3,12 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
-
 from classify import cjk_char_count, normalize_text
-from geometry import bbox_area, bbox_center, bbox_overlap_area, bbox_overlap_width, bbox_union, clamp_bbox
+from geometry import bbox_area, bbox_center, bbox_overlap_width, bbox_union, clamp_bbox
 from render_plan import (
     PageRenderPlan,
     RenderItem,
     TEXT_RENDER_KINDS,
-    VECTOR_BODY_COLOR,
     bbox_significantly_overlaps_protected,
     ledger_classifications,
     slice_text_spans,
@@ -22,24 +19,7 @@ from regions import TEXT_PROTECTED_GAP_PT
 
 TOOL_ROOT = Path(__file__).resolve().parent
 VENDOR_ROOT = TOOL_ROOT / "vendor"
-DEFAULT_RASTER_FONT_PATH = "/usr/share/fonts/truetype/arphic/uming.ttc"
-RASTER_FONT_PATHS = (
-    DEFAULT_RASTER_FONT_PATH,
-    "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "/System/Library/Fonts/STHeiti Light.ttc",
-    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-    "/System/Library/Fonts/Supplemental/Songti.ttc",
-    "/System/Library/Fonts/STHeiti Medium.ttc",
-)
-RASTER_FONT_FACE_INDEXES = {
-    "/System/Library/Fonts/STHeiti Light.ttc": 1,  # Heiti SC Light
-    "/System/Library/Fonts/Supplemental/Songti.ttc": 3,  # Songti SC Light
-    "/System/Library/Fonts/STHeiti Medium.ttc": 1,  # Heiti SC Medium, last-resort only
-}
 SOURCE_FONT_SCALE = 0.94
-RASTER_LINE_HEIGHT_FACTOR = 1.25 * 1.20
-TEXT_BOX_MARGIN_PX = 8
-RASTER_VERTICAL_TEXT_MAX_SOURCE_CHARS = 80
 
 VECTOR_FONT = "china-s"
 MATH_VECTOR_FONT = "MathF"
@@ -76,7 +56,6 @@ class TextStyle:
     font_size: float
     line_height_factor: float
     paragraph_spacing: float = 0.0
-    color: tuple[float, float, float] = VECTOR_BODY_COLOR
     min_line_height_factor: float | None = None
     min_paragraph_spacing: float | None = None
 
@@ -136,40 +115,14 @@ STYLE_POLICY_SPLIT_SOURCE_CLASSES = {
 }
 
 
-def raster_font_path() -> str | None:
-    for path in RASTER_FONT_PATHS:
-        if Path(path).exists():
-            return path
-    return None
-
-
-def raster_image_font(font_size: int):
-    attempted = []
-    for path in RASTER_FONT_PATHS:
-        if not Path(path).exists():
-            continue
-        attempted.append(path)
-        try:
-            return ImageFont.truetype(path, font_size, index=RASTER_FONT_FACE_INDEXES.get(path, 0))
-        except OSError:
-            continue
-    checked = ", ".join(attempted or RASTER_FONT_PATHS)
-    raise OSError(f"cannot open raster CJK font resource; checked: {checked}")
-
-
-def raster_line_height(font) -> int:
-    ascent, descent = font.getmetrics()
-    return int((ascent + descent) * RASTER_LINE_HEIGHT_FACTOR)
-
-
-def _load_fitz():
+def load_fitz():
     if str(VENDOR_ROOT) not in sys.path:
         sys.path.insert(0, str(VENDOR_ROOT))
     try:
         import fitz
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
-            "Vector PDF rendering requires PyMuPDF. "
+            "PDF rendering requires PyMuPDF. "
             "Install it with: python3 -m pip install --target vendor pymupdf"
         ) from exc
     return fitz
@@ -243,11 +196,14 @@ def pdf_token_font(token: str) -> str:
     return VECTOR_FONT
 
 
+_MATH_FONT_PATH_CACHE: dict[tuple[str, ...], str | None] = {}
+
+
 def math_vector_font_path() -> str | None:
-    for path in MATH_VECTOR_FONT_PATHS:
-        if Path(path).exists():
-            return path
-    return None
+    key = tuple(MATH_VECTOR_FONT_PATHS)
+    if key not in _MATH_FONT_PATH_CACHE:
+        _MATH_FONT_PATH_CACHE[key] = next((path for path in key if Path(path).exists()), None)
+    return _MATH_FONT_PATH_CACHE[key]
 
 
 def pdf_token_uses_math_font(token: str) -> bool:
@@ -404,7 +360,8 @@ def _wrapped_item_text(item: RenderItem, fitz):
 
 def _minimum_text_height(lines, font_size: float, style: TextStyle) -> float:
     return text_height_for_lines(
-        lines, font_size, style.min_line_height_factor or style.line_height_factor,
+        lines, font_size,
+        style.min_line_height_factor if style.min_line_height_factor is not None else style.line_height_factor,
         style.min_paragraph_spacing if style.min_paragraph_spacing is not None else style.paragraph_spacing,
     )
 
@@ -465,7 +422,7 @@ def release_visual_clip_overcapture_for_text_fit(plan: PageRenderPlan, page_size
     if not source_by_component:
         return False
     if fitz is None:
-        fitz = _load_fitz()
+        fitz = load_fitz()
     visual_items = [
         item
         for item in plan.items
@@ -509,7 +466,7 @@ def release_visual_clip_overcapture_for_text_fit(plan: PageRenderPlan, page_size
 
 def expand_text_boxes_to_fit(plan: PageRenderPlan, page_size, fitz=None) -> None:
     if fitz is None:
-        fitz = _load_fitz()
+        fitz = load_fitz()
     for item in sorted(plan.items, key=lambda candidate: (candidate.bbox[1], candidate.bbox[0])):
         if not item_is_expandable_body_text(item):
             continue
@@ -554,33 +511,34 @@ def item_is_body_layout_text(item: RenderItem) -> bool:
     )
 
 
-def lane_shares_item(lane_box, item: RenderItem) -> bool:
-    overlap = bbox_overlap_width(lane_box, item.bbox)
-    min_width = max(1.0, min(lane_box[2] - lane_box[0], item.bbox[2] - item.bbox[0]))
-    return overlap >= min_width * 0.50
+def boxes_share_column(left_box, right_box, *, overlap_ratio: float = 0.50) -> bool:
+    overlap = bbox_overlap_width(left_box, right_box)
+    min_width = min(max(0.0, left_box[2] - left_box[0]), max(0.0, right_box[2] - right_box[0]))
+    return min_width > 0 and overlap >= min_width * overlap_ratio
+
+
+def cluster_vertical_lanes(entries, box_for, *, overlap_ratio: float = 0.50) -> list[list]:
+    lanes: list[list] = []
+    lane_boxes: list[tuple[float, float, float, float]] = []
+    for entry in sorted(entries, key=lambda value: (box_for(value)[0], box_for(value)[1])):
+        entry_box = tuple(float(coord) for coord in box_for(entry))
+        target = next(
+            (idx for idx, lane_box in enumerate(lane_boxes)
+             if boxes_share_column(lane_box, entry_box, overlap_ratio=overlap_ratio)),
+            None,
+        )
+        if target is None:
+            lanes.append([entry])
+            lane_boxes.append(entry_box)
+        else:
+            lanes[target].append(entry)
+            lane_boxes[target] = bbox_union([lane_boxes[target], entry_box])
+    return [sorted(lane, key=lambda value: box_for(value)[1]) for lane in lanes]
 
 
 def body_layout_lanes(plan: PageRenderPlan) -> list[list[int]]:
-    candidates = [
-        (idx, item)
-        for idx, item in enumerate(plan.items)
-        if item_is_body_layout_text(item)
-    ]
-    lanes: list[list[int]] = []
-    lane_boxes: list[tuple[float, float, float, float]] = []
-    for idx, item in sorted(candidates, key=lambda pair: (pair[1].bbox[0], pair[1].bbox[1])):
-        target = None
-        for lane_idx, lane_box in enumerate(lane_boxes):
-            if lane_shares_item(lane_box, item):
-                target = lane_idx
-                break
-        if target is None:
-            lanes.append([idx])
-            lane_boxes.append(item.bbox)
-            continue
-        lanes[target].append(idx)
-        lane_boxes[target] = bbox_union([lane_boxes[target], item.bbox])
-    return [sorted(lane, key=lambda idx: plan.items[idx].bbox[1]) for lane in lanes]
+    candidates = [idx for idx, item in enumerate(plan.items) if item_is_body_layout_text(item)]
+    return cluster_vertical_lanes(candidates, lambda idx: plan.items[idx].bbox, overlap_ratio=0.50)
 
 
 def anchor_between_body_items(left: RenderItem, right: RenderItem, anchors: list[RenderItem]) -> bool:
@@ -706,7 +664,7 @@ def backfill_body_group_before_bottom_anchor(
 
 def rebalance_body_text_flows(plan: PageRenderPlan, page_size, fitz=None) -> None:
     if fitz is None:
-        fitz = _load_fitz()
+        fitz = load_fitz()
     for lane in body_layout_lanes(plan):
         for group in split_body_layout_lane(plan, lane):
             items = [plan.items[idx] for idx in group]
@@ -755,210 +713,14 @@ def rebalance_body_text_flows(plan: PageRenderPlan, page_size, fitz=None) -> Non
                 y += height + gap
 
 
-def wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int):
-    paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
-    lines = []
-    dummy = ImageDraw.Draw(Image.new("RGB", (10, 10), "white"))
-
-    def text_width(value: str) -> int:
-        bbox = dummy.textbbox((0, 0), value, font=font)
-        return bbox[2] - bbox[0]
-
-    def tokens_for(paragraph: str) -> list[str]:
-        return re.findall(
-            r"\s+|[A-Za-z0-9][A-Za-z0-9._+:/%#?=&~×-]*|.",
-            paragraph,
-            flags=re.S,
-        )
-
-    def append_long_token(token: str, current: str):
-        for ch in token:
-            candidate = current + ch
-            if text_width(candidate) <= max_width or not current:
-                current = candidate
-            else:
-                lines.append(current.rstrip())
-                current = ch
-        return current
-
-    for paragraph in paragraphs:
-        current = ""
-        for token in tokens_for(paragraph):
-            if token.isspace() and not current:
-                continue
-            candidate = current + token
-            if text_width(candidate) <= max_width or not current:
-                current = candidate
-            else:
-                lines.append(current.rstrip())
-                token = token.lstrip()
-                if not token:
-                    current = ""
-                elif text_width(token) <= max_width:
-                    current = token
-                else:
-                    current = append_long_token(token, "")
-            if current and text_width(current) > max_width:
-                current = append_long_token(current, "")
-        if current:
-            lines.append(current.rstrip())
-    return lines or [text]
-
-
-def fit_font_and_lines(
-    text: str,
-    box_width: int,
-    box_height: int,
-    vertical: bool,
-    max_font_size: int | None = None,
-):
-    if vertical:
-        max_size = max(14, min(box_width, box_height // 2))
-        return max_size, [text]
-
-    low, high = 10, max(12, min(80, box_height))
-    if max_font_size is not None:
-        high = max(low, min(high, max_font_size))
-    best = (10, wrap_text(text, raster_image_font(10), box_width))
-    while low <= high:
-        mid = (low + high) // 2
-        font = raster_image_font(mid)
-        lines = wrap_text(text, font, box_width)
-        line_height = raster_line_height(font)
-        total_height = line_height * max(1, len(lines))
-        if total_height <= box_height:
-            best = (mid, lines)
-            low = mid + 1
-        else:
-            high = mid - 1
-    return best
-
-
 def source_line_count(text: str) -> int:
     return max(1, normalize_text(text).count("\n") + 1)
-
-
-def target_font_size_for_block(block, dpi: int, vertical: bool) -> int | None:
-    if vertical:
-        return None
-    scale = dpi / 72.0
-    block_height_px = max(1.0, (block["yMax"] - block["yMin"]) * scale)
-    source_line_height = block_height_px / source_line_count(block.get("text", ""))
-    return max(10, int(round(source_line_height / RASTER_LINE_HEIGHT_FACTOR * SOURCE_FONT_SCALE)))
-
-
-def raster_text_should_render_vertical(text: str, box) -> bool:
-    x0, y0, x1, y1 = box
-    normalized = normalize_text(text)
-    if len(normalized) > RASTER_VERTICAL_TEXT_MAX_SOURCE_CHARS:
-        return False
-    if "\n" in normalized:
-        return False
-    return (y1 - y0) > (x1 - x0) * 3 and len(normalized) > 4
 
 
 def target_font_size_points_for_block(block, *, max_size: float = 30.0) -> float:
     block_height_pt = max(1.0, block["yMax"] - block["yMin"])
     source_line_height = block_height_pt / source_line_count(block.get("text", ""))
     return max(6.0, min(max_size, source_line_height / 1.25 * SOURCE_FONT_SCALE))
-
-
-def avoid_protected_boxes(box, protected_boxes):
-    x0, y0, x1, y1 = box
-    for protected in protected_boxes or []:
-        if bbox_overlap_area((x0, y0, x1, y1), protected) <= 0:
-            continue
-        protected_center_y = (protected[1] + protected[3]) / 2
-        if y1 <= protected_center_y:
-            y1 = min(y1, protected[1])
-        elif y0 >= protected_center_y:
-            y0 = max(y0, protected[3])
-        else:
-            top_space = protected[1] - y0
-            bottom_space = y1 - protected[3]
-            if top_space >= bottom_space:
-                y1 = min(y1, protected[1])
-            else:
-                y0 = max(y0, protected[3])
-        if x1 - x0 < 8 or y1 - y0 < 8:
-            return None
-    return x0, y0, x1, y1
-
-
-def text_required_height(text: str, width: int, font_size: int) -> int:
-    font = raster_image_font(font_size)
-    lines = wrap_text(text, font, width)
-    line_height = raster_line_height(font)
-    return line_height * max(1, len(lines)) + 4
-
-
-def boxes_horizontally_conflict(box_a, box_b) -> bool:
-    overlap = bbox_overlap_width(box_a, box_b)
-    min_width = max(1, min(box_a[2] - box_a[0], box_b[2] - box_b[0]))
-    return overlap >= min_width * 0.2
-
-
-def build_render_boxes(
-    blocks,
-    translations,
-    dpi: int,
-    page_width: int,
-    page_height: int,
-    protected_boxes,
-    *,
-    block_to_px_box,
-    translation_resolver,
-):
-    """Lay out text already selected by rendering planning, without reclassifying it."""
-    base_boxes = {}
-    for block in blocks:
-        translation = translation_resolver(block, translations)
-        if not translation:
-            continue
-        box = block_to_px_box(block, dpi, page_width, page_height, pad=2)
-        box = avoid_protected_boxes(box, protected_boxes)
-        if box is not None:
-            base_boxes[block["id"]] = box
-
-    render_boxes = dict(base_boxes)
-    occupied = list(base_boxes.items())
-    protected_occupied = [(f"protected-{idx}", box) for idx, box in enumerate(protected_boxes or [])]
-    for block in blocks:
-        box = base_boxes.get(block["id"])
-        if box is None:
-            continue
-        translation = translation_resolver(block, translations)
-        x0, y0, x1, y1 = box
-        width = max(10, x1 - x0 - 4)
-        vertical = raster_text_should_render_vertical(block.get("text", ""), (x0, y0, x1, y1))
-        target_font_size = target_font_size_for_block(block, dpi, vertical)
-        if target_font_size is None:
-            continue
-        required_height = text_required_height(translation, width, target_font_size)
-        current_height = y1 - y0
-        if required_height <= current_height:
-            continue
-
-        top_limit = TEXT_BOX_MARGIN_PX
-        bottom_limit = page_height - TEXT_BOX_MARGIN_PX
-        for other_id, other_box in occupied + protected_occupied:
-            if other_id == block["id"]:
-                continue
-            if not boxes_horizontally_conflict(box, other_box):
-                continue
-            if other_box[3] <= y0:
-                top_limit = max(top_limit, other_box[3] + TEXT_BOX_MARGIN_PX)
-            elif other_box[1] >= y1:
-                bottom_limit = min(bottom_limit, other_box[1] - TEXT_BOX_MARGIN_PX)
-
-        remaining = required_height - current_height
-        grow_down = max(0, min(remaining, bottom_limit - y1))
-        y1 += grow_down
-        remaining -= grow_down
-        grow_up = max(0, min(remaining, y0 - top_limit))
-        y0 -= grow_up
-        render_boxes[block["id"]] = (x0, y0, x1, y1)
-    return render_boxes
 
 
 def style_name_for_heading_text(text: str) -> str:
@@ -1106,9 +868,9 @@ def split_text_units(text: str) -> list[str]:
 def text_units_fit_segment(units: list[str], segment, style: TextStyle, fitz) -> bool:
     if not units:
         return True
-    font_size = style.font_size
-    lines = wrap_mixed_pdf_text(fitz, "\n".join(units), segment[2] - segment[0], font_size)
-    return fitted_text_spacing(lines, font_size, segment[3] - segment[1], style) is not None
+    return text_box_fit_plan(
+        fitz, "\n".join(units), max(1.0, segment[2] - segment[0]), segment[3] - segment[1], style,
+    ) is not None
 
 
 def distribute_text_across_segments(text: str, segments, style: TextStyle | None = None, fitz=None) -> list[str]:
@@ -1118,7 +880,7 @@ def distribute_text_across_segments(text: str, segments, style: TextStyle | None
     if style is None:
         style = text_style("body")
     if fitz is None:
-        fitz = _load_fitz()
+        fitz = load_fitz()
     result = []
     start = 0
     for idx, segment in enumerate(segments):
@@ -1281,7 +1043,7 @@ def validate_plan_style_policy(plan: PageRenderPlan) -> list[str]:
 
 def validate_plan_text_fit(plan: PageRenderPlan, fitz=None) -> list[str]:
     if fitz is None:
-        fitz = _load_fitz()
+        fitz = load_fitz()
     errors = []
     for item in plan.items:
         if item.kind not in TEXT_RENDER_KINDS or not item.text.strip():
