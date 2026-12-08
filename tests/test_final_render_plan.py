@@ -498,7 +498,6 @@ class FinalRenderPlanTests(unittest.TestCase):
             self.assertEqual([render_plan.render_plan_json_dumps(p) for p in result.plans], before)
             payload = json.loads(Path(report["visual_report_json"]).read_text())
             self.assertEqual(payload["checked_pages"], [2, 3])
-            self.assertEqual(set(payload["rendered_png_paths"]), {"2", "3"})
             self.assertEqual(payload["error_count"], 0)
             self.assertEqual(report["deterministic_issue_count"], 0)
 

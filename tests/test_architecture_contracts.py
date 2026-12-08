@@ -5,8 +5,6 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
-
 import classify
 import layout
 import pipeline
@@ -36,27 +34,6 @@ class SourceContractTests(unittest.TestCase):
         self.assertEqual(analysis.classes, {"number": "heading", "title": "heading"})
         plan = pipeline.build_page_render_plan(2, blocks, {"title": "系统设计"}, (623, 801), source_analysis=analysis)
         self.assertEqual({entry.block_id: entry.classification for entry in plan.ledger}, analysis.classes)
-
-    def test_ocr_coordinates_use_each_source_pages_size(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for page, size in ((1, (400, 800)), (2, (800, 400))):
-                Image.new("RGB", size, "white").save(root / f"page-{page:03d}.png")
-
-            def ocr(path):
-                with Image.open(path) as image:
-                    w, h = image.size
-                return [([[w/4, h/4], [w*3/4, h/4], [w*3/4, h*.3], [w/4, h*.3]],
-                         "This is an ordinary paragraph about the system.", .99)], None
-
-            with patch.object(pipeline, "load_rapidocr", return_value=ocr):
-                pages = pipeline.generate_ocr_pages(
-                    {"pages_dir": root}, {1: (200, 400), 2: (400, 200)})
-            self.assertEqual([(p[0]["xMin"], p[0]["yMin"]) for p in pages], [(50, 100), (100, 50)])
-            (root / "page-001.png").unlink()
-            with patch.object(pipeline, "load_rapidocr", return_value=ocr):
-                subset = pipeline.generate_ocr_pages({"pages_dir": root}, {2: (400, 200)})
-            self.assertEqual(subset[1], pages[1])
 
     def test_journal_footer_preserves_actual_volume_and_date(self):
         for issue in ("Vol. 13, No. 2, April 1991.", "Vol. 46, No. 1, March 2024."):

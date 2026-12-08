@@ -32,12 +32,11 @@ class LayoutPolicyTests(unittest.TestCase):
                 self.assertTrue(any("font size" in message for _, message in issues))
 
     def test_reason_does_not_select_style_flow_or_spacing(self):
-        for reason in ("", "callout_body", "source_paragraph_split", "journal_footer", "reference_original"):
+        for reason in ("", "callout_body", "journal_footer", "reference_original"):
             with self.subTest(reason=reason):
                 item = self.item(reason=reason)
                 self.assertTrue(layout.item_is_body_layout_text(item))
                 self.assertTrue(pipeline.item_is_body_flow_text(item, {"body": "body"}))
-                self.assertEqual(layout.body_group_max_gap([item]), layout.BODY_FLOW_MAX_GAP_PT)
                 item.style_name = ""
                 self.assertEqual(layout.render_text_style_name(item), "body")
 
@@ -45,11 +44,8 @@ class LayoutPolicyTests(unittest.TestCase):
         for reason in ("", "diagnostic text changed"):
             with self.subTest(reason=reason):
                 callout = self.item(role="callout", reason=reason)
-                paragraph = self.item(role="source_paragraph", reason=reason)
                 self.assertFalse(layout.item_is_body_layout_text(callout))
                 self.assertFalse(pipeline.item_is_body_flow_text(callout, {"body": "body"}))
-                self.assertFalse(pipeline.item_is_body_flow_text(paragraph, {"body": "body"}))
-                self.assertEqual(layout.body_group_max_gap([paragraph]), layout.SOURCE_PARAGRAPH_FLOW_MAX_GAP_PT)
 
     def test_role_split_allows_only_its_styles_and_still_checks_font(self):
         valid = self.item(role="embedded_heading", style="subheading", reason="changed explanation")
@@ -92,18 +88,16 @@ class LayoutPolicyTests(unittest.TestCase):
         self.assertEqual(item.font_policy, "compact_body_flow")
         self.assertEqual(layout.validate_plan_style_policy(plan), [])
 
-    def test_callout_and_source_paragraph_are_not_merged_when_reason_changes(self):
-        for role in ("callout", "source_paragraph"):
-            with self.subTest(role=role):
-                first = self.item(role=role, reason="edited")
-                second = copy.deepcopy(first)
-                second.source_ids = ["second"]
-                second.bbox = (20, 92, 280, 152)
-                plan = self.plan(first)
-                plan.items.append(second)
-                plan.coverage.append(render_plan.CoverageSource("second", "body"))
-                pipeline.merge_adjacent_body_text_flows(plan)
-                self.assertEqual(len(plan.items), 2)
+    def test_callout_is_not_merged_when_reason_changes(self):
+        first = self.item(role="callout", reason="edited")
+        second = copy.deepcopy(first)
+        second.source_ids = ["second"]
+        second.bbox = (20, 92, 280, 152)
+        plan = self.plan(first)
+        plan.items.append(second)
+        plan.coverage.append(render_plan.CoverageSource("second", "body"))
+        pipeline.merge_adjacent_body_text_flows(plan)
+        self.assertEqual(len(plan.items), 2)
 
     def test_splitting_preserves_layout_font_and_component_identity(self):
         item = self.item(role="callout", policy="source_adapted", size=10)
@@ -193,66 +187,60 @@ class LayoutPolicyTests(unittest.TestCase):
         plan.coverage.append(render_plan.CoverageSource("reference", "reference"))
         self.assertTrue(layout.validate_plan_style_policy(plan))
 
-    def test_contained_merge_preserves_callouts_and_source_paragraphs(self):
-        for role in ("callout", "source_paragraph"):
-            for protected_side in ("large", "small"):
-                with self.subTest(role=role, protected_side=protected_side):
-                    large = self.item()
-                    large.bbox = (20, 20, 280, 260)
-                    small = self.item()
-                    small.source_ids = ["small"]
-                    small.bbox = (40, 100, 220, 119)
-                    protected = large if protected_side == "large" else small
-                    protected.layout_role = role
-                    if role == "callout":
-                        protected.style_name = "heading"
-                        protected.font_size = layout.DOCUMENT_STYLES["heading"].font_size
-                    plan = self.plan(large)
-                    plan.items.append(small)
-                    plan.coverage.append(render_plan.CoverageSource("small", "body"))
-                    self.assertEqual(layout.validate_plan_style_policy(plan), [])
-                    pipeline.merge_contained_text_fragments(plan)
-                    self.assertEqual(len(plan.items), 2)
-                    self.assertIn(protected, plan.items)
+    def test_contained_merge_preserves_callouts(self):
+        for protected_side in ("large", "small"):
+            with self.subTest(protected_side=protected_side):
+                large = self.item()
+                large.bbox = (20, 20, 280, 260)
+                small = self.item()
+                small.source_ids = ["small"]
+                small.bbox = (40, 100, 220, 119)
+                protected = large if protected_side == "large" else small
+                protected.layout_role = "callout"
+                protected.style_name = "heading"
+                protected.font_size = layout.DOCUMENT_STYLES["heading"].font_size
+                plan = self.plan(large)
+                plan.items.append(small)
+                plan.coverage.append(render_plan.CoverageSource("small", "body"))
+                self.assertEqual(layout.validate_plan_style_policy(plan), [])
+                pipeline.merge_contained_text_fragments(plan)
+                self.assertEqual(len(plan.items), 2)
+                self.assertIn(protected, plan.items)
 
     def test_numbered_repair_does_not_move_anchored_layout_roles(self):
-        for role in ("callout", "source_paragraph"):
-            with self.subTest(role=role):
-                first = self.item()
-                first.text = "(2) 普通正文。"
-                first.bbox = (20, 30, 280, 70)
-                anchored = self.item(role=role)
-                anchored.source_ids = ["anchored"]
-                anchored.text = "(1) 警示正文。"
-                anchored.bbox = (20, 90, 280, 130)
-                plan = self.plan(first)
-                plan.items.append(anchored)
-                plan.coverage.append(render_plan.CoverageSource("anchored", "body"))
-                before = [i.bbox for i in plan.items]
-                pipeline.repair_numbered_enumeration_flow(plan)
-                self.assertEqual([i.bbox for i in plan.items], before)
+        first = self.item()
+        first.text = "(2) 普通正文。"
+        first.bbox = (20, 30, 280, 70)
+        anchored = self.item(role="callout")
+        anchored.source_ids = ["anchored"]
+        anchored.text = "(1) 警示正文。"
+        anchored.bbox = (20, 90, 280, 130)
+        plan = self.plan(first)
+        plan.items.append(anchored)
+        plan.coverage.append(render_plan.CoverageSource("anchored", "body"))
+        before = [i.bbox for i in plan.items]
+        pipeline.repair_numbered_enumeration_flow(plan)
+        self.assertEqual([i.bbox for i in plan.items], before)
 
     def test_numbered_continuation_does_not_cross_anchored_layout_roles(self):
-        for role in ("callout", "source_paragraph"):
-            for protected_side in ("source", "target"):
-                with self.subTest(role=role, protected_side=protected_side):
-                    first = self.item(role=role if protected_side == "target" else "normal")
-                    first.text = "(1) 普通正文。"
-                    first.bbox = (20, 30, 280, 70)
-                    second = self.item(role=role if protected_side == "source" else "normal")
-                    second.source_ids = ["second"]
-                    second.text = "警示说明。(2) 警示列表。"
-                    second.bbox = (20, 90, 280, 130)
-                    plan = self.plan(first)
-                    plan.items.append(second)
-                    plan.coverage.append(render_plan.CoverageSource("second", "body"))
-                    before = [i.text for i in plan.items]
-                    pipeline.repair_numbered_enumeration_flow(plan)
-                    self.assertEqual([i.text for i in plan.items], before)
+        for protected_side in ("source", "target"):
+            with self.subTest(protected_side=protected_side):
+                first = self.item(role="callout" if protected_side == "target" else "normal")
+                first.text = "(1) 普通正文。"
+                first.bbox = (20, 30, 280, 70)
+                second = self.item(role="callout" if protected_side == "source" else "normal")
+                second.source_ids = ["second"]
+                second.text = "警示说明。(2) 警示列表。"
+                second.bbox = (20, 90, 280, 130)
+                plan = self.plan(first)
+                plan.items.append(second)
+                plan.coverage.append(render_plan.CoverageSource("second", "body"))
+                before = [i.text for i in plan.items]
+                pipeline.repair_numbered_enumeration_flow(plan)
+                self.assertEqual([i.text for i in plan.items], before)
 
     def test_short_fragment_absorption_preserves_roles_and_invalid_permissions(self):
-        for role, classification in (("callout", "body"), ("source_paragraph", "body"),
-                                     ("bogus", "body"), ("normal", "reference")):
+        for role, classification in (("callout", "body"), ("bogus", "body"), ("normal", "reference")):
             with self.subTest(role=role, classification=classification):
                 first = self.item()
                 first.text = "普通正文，包括链表。"

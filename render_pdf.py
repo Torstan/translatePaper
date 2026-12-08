@@ -1,69 +1,31 @@
-import io
 from pathlib import Path
 
-from PIL import Image
-
-from geometry import bbox_intersection, page_to_pixel_crop_box
+from geometry import bbox_intersection
 from layout import (
-    TextStyle,
-    drawable_pdf_line_tokens,
-    load_fitz,
-    pdf_token_font,
-    pdf_token_fontfile,
-    pdf_token_width,
-    render_text_style_name,
-    text_box_fit_plan,
-    text_style,
+    TextStyle, drawable_pdf_line_tokens, load_fitz, pdf_token_font, pdf_token_fontfile,
+    pdf_token_width, render_text_style_name, text_box_fit_plan, text_style,
 )
 from render_plan import TEXT_RENDER_KINDS, VECTOR_BODY_COLOR, RenderItem
 from regions import grouped_image_row_clips, image_info_preserve_bbox, valid_image_insert_bbox
 
 
 def insert_vector_textbox(
-    page,
-    fitz,
-    rect,
-    text: str,
-    font_size: float,
-    color,
-    *,
-    line_height_factor: float = 1.22,
-    paragraph_spacing: float = 0.0,
-    min_line_height_factor: float | None = None,
-    min_paragraph_spacing: float | None = None,
+    page, fitz, rect, text: str, font_size: float, color, *,
+    line_height_factor: float = 1.22, paragraph_spacing: float = 0.0,
+    min_line_height_factor: float | None = None, min_paragraph_spacing: float | None = None,
     style: TextStyle | None = None,
 ):
     if not text.strip() or rect.is_empty:
         return True
-
-    fit_style = style if style is not None else TextStyle(
-        font_size=font_size, line_height_factor=line_height_factor,
-        paragraph_spacing=paragraph_spacing,
-        min_line_height_factor=min_line_height_factor,
-        min_paragraph_spacing=min_paragraph_spacing,
-    )
+    fit_style = style or TextStyle(font_size, line_height_factor, paragraph_spacing, min_line_height_factor, min_paragraph_spacing)
     plan = text_box_fit_plan(fitz, text, rect.width, rect.height, fit_style, font_size=font_size)
     if plan is None:
         return False
-    draw_mixed_pdf_lines(
-        page, fitz, rect, plan.lines, plan.font_size,
-        plan.font_size * plan.line_height_factor, color,
-        paragraph_spacing=plan.paragraph_spacing,
-    )
+    draw_mixed_pdf_lines(page, fitz, rect, plan.lines, plan.font_size, plan.font_size * plan.line_height_factor, color, paragraph_spacing=plan.paragraph_spacing)
     return True
 
 
-def draw_mixed_pdf_lines(
-    page,
-    fitz,
-    rect,
-    lines,
-    font_size: float,
-    line_height: float,
-    color,
-    *,
-    paragraph_spacing: float = 0.0,
-):
+def draw_mixed_pdf_lines(page, fitz, rect, lines, font_size: float, line_height: float, color, *, paragraph_spacing: float = 0.0):
     y = rect.y0 + font_size
     for line in lines:
         if y > rect.y1:
@@ -75,61 +37,42 @@ def draw_mixed_pdf_lines(
         for token in drawable_pdf_line_tokens(line):
             if not token:
                 continue
-            fontname = pdf_token_font(token)
             fontfile = pdf_token_fontfile(token)
             kwargs = {"fontfile": fontfile} if fontfile else {}
-            page.insert_text((x, y), token, fontsize=font_size, fontname=fontname, color=color, **kwargs)
+            page.insert_text((x, y), token, fontsize=font_size, fontname=pdf_token_font(token), color=color, **kwargs)
             x += pdf_token_width(fitz, token, font_size)
         y += line_height
 
 
 def source_image_items(src_page, page_num: int) -> list[RenderItem]:
-    """Choose resources from source PDF facts before layout or drawing.
-
-    IDs identify occurrences, not xrefs: one resource can appear twice on a page.
-    Masked images and grouped rows preserve their composited page appearance.
-    """
+    """Choose image resources from source PDF facts before layout or drawing."""
     page_area = max(1.0, src_page.rect.get_area())
-    image_entries = []
+    entries = []
     for index, info in enumerate(src_page.get_image_info(xrefs=True)):
         bbox = image_info_preserve_bbox(info, page_area)
-        if bbox is None or not valid_image_insert_bbox(bbox):
-            continue
-        # The source PDF clips off-page images naturally. Preserve only visible
-        # pixels, and use a crop instead of stretching the full image resource.
-        bbox = bbox_intersection(bbox, src_page.rect)
-        if bbox is None:
-            continue
-        image_entries.append({"index": index, "info": info, "bbox": bbox})
+        if bbox is not None and valid_image_insert_bbox(bbox) and (clipped := bbox_intersection(bbox, src_page.rect)) is not None:
+            entries.append({"index": index, "info": info, "bbox": clipped})
 
-    items = []
-    grouped_indices = set()
-    for clip in grouped_image_row_clips(image_entries, (src_page.rect.width, src_page.rect.height)):
-        if not valid_image_insert_bbox(clip["bbox"]):
-            continue
-        items.append(RenderItem("original_image_clip",
-                                [f"p{page_num:03d}i{index:04d}" for index in sorted(clip["indices"])],
-                                tuple(clip["bbox"]), fallback_reason="native_image_row", source_image_xref=0))
-        grouped_indices.update(clip["indices"])
+    items, grouped_indices = [], set()
+    for clip in grouped_image_row_clips(entries, (src_page.rect.width, src_page.rect.height)):
+        if valid_image_insert_bbox(clip["bbox"]):
+            items.append(RenderItem("original_image_clip", [f"p{page_num:03d}i{i:04d}" for i in sorted(clip["indices"])],
+                                    tuple(clip["bbox"]), fallback_reason="native_image_row", source_image_xref=0))
+            grouped_indices.update(clip["indices"])
 
-    for entry in image_entries:
+    for entry in entries:
         if entry["index"] in grouped_indices:
             continue
         info = entry["info"]
-        if not valid_image_insert_bbox(entry["bbox"]):
-            continue
-        xref = info.get("xref") or 0
-        if info.get("has-mask") or entry["bbox"] != tuple(info["bbox"]):
-            xref = 0
-        elif xref:
+        xref = 0 if (info.get("has-mask") or entry["bbox"] != tuple(info["bbox"])) else (info.get("xref") or 0)
+        if xref:
             try:
                 if not src_page.parent.extract_image(xref).get("image"):
                     xref = 0
             except Exception:  # noqa: BLE001
                 xref = 0
         items.append(RenderItem("original_image_clip", [f"p{page_num:03d}i{entry['index']:04d}"],
-                                tuple(entry["bbox"]), fallback_reason="native_source_image",
-                                source_image_xref=xref))
+                                tuple(entry["bbox"]), fallback_reason="native_source_image", source_image_xref=xref))
     return items
 
 
@@ -137,49 +80,20 @@ def insert_source_clip(src_page, out_page, fitz, bbox, dpi: int):
     rect = fitz.Rect(bbox)
     if rect.is_empty:
         return
-    matrix = fitz.Matrix(dpi / 72.0, dpi / 72.0)
-    pix = src_page.get_pixmap(matrix=matrix, clip=rect, alpha=False)
+    pix = src_page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0), clip=rect, alpha=False)
     out_page.insert_image(rect, pixmap=pix, keep_proportion=False)
 
 
 def source_page_image_path(job_paths, page_num: int) -> Path | None:
-    if not job_paths:
-        return None
-    pages_dir = job_paths.get("pages_dir")
+    pages_dir = job_paths.get("pages_dir") if job_paths else None
     if not pages_dir:
         return None
     path = Path(pages_dir) / f"page-{page_num:03d}.png"
     return path if path.exists() else None
 
 
-def source_image_clip_stream(source_image_path: Path, page_rect, bbox) -> bytes | None:
-    rect = tuple(float(value) for value in bbox)
-    if rect[2] <= rect[0] or rect[3] <= rect[1]:
-        return None
-    with Image.open(source_image_path) as image:
-        source = image.convert("RGB")
-        page_size = max(1.0, float(page_rect.width)), max(1.0, float(page_rect.height))
-        crop_box = page_to_pixel_crop_box(source.size, rect, page_size)
-        if crop_box[2] <= crop_box[0] or crop_box[3] <= crop_box[1]:
-            return None
-        clipped = source.crop(crop_box)
-        out = io.BytesIO()
-        clipped.save(out, format="PNG", optimize=True)
-        return out.getvalue()
-
-
-def insert_source_image_clip(out_page, fitz, source_image_path: Path, page_rect, bbox) -> bool:
-    rect = fitz.Rect(bbox)
-    if rect.is_empty:
-        return False
-    stream = source_image_clip_stream(source_image_path, page_rect, bbox)
-    if not stream:
-        return False
-    out_page.insert_image(rect, stream=stream, keep_proportion=False)
-    return True
-
-
 def render_plan_item(out_page, src_page, fitz, item: RenderItem, dpi: int, source_image_path: Path | None = None):
+    del source_image_path
     rect = fitz.Rect(item.bbox)
     if item.kind in TEXT_RENDER_KINDS:
         style = text_style(render_text_style_name(item))
@@ -188,16 +102,10 @@ def render_plan_item(out_page, src_page, fitz, item: RenderItem, dpi: int, sourc
             return
         raise RuntimeError(f"text item {item.source_ids or item.fallback_reason} did not fit during render")
     if item.kind == "original_image_clip":
-        if item.source_image_xref is not None:
-            if item.source_image_xref == 0:
-                insert_source_clip(src_page, out_page, fitz, item.bbox, dpi)
-            else:
-                stream = src_page.parent.extract_image(item.source_image_xref).get("image")
-                if not stream:
-                    raise RuntimeError(f"missing planned image resource {item.source_image_xref}")
-                out_page.insert_image(rect, stream=stream, keep_proportion=False)
-            return
-        if source_image_path and insert_source_image_clip(out_page, fitz, source_image_path, src_page.rect, item.bbox):
+        if item.source_image_xref:
+            stream = src_page.parent.extract_image(item.source_image_xref).get("image")
+            if not stream:
+                raise RuntimeError(f"missing planned image resource {item.source_image_xref}")
+            out_page.insert_image(rect, stream=stream, keep_proportion=False)
             return
         insert_source_clip(src_page, out_page, fitz, item.bbox, dpi)
-        return

@@ -215,7 +215,7 @@ class TranslationBatchTests(unittest.TestCase):
                 job = root / "jobs" / "input"
                 (job / "pages").mkdir(parents=True)
                 (job / "source_pages.json").write_text(json.dumps(pages))
-                (job / "source_cache_key.txt").write_text(pipeline.source_cache_key(source, 72, 1, 2, False))
+                (job / "source_cache_key.txt").write_text(pipeline.source_cache_key(source, 72, 1, 2))
                 with Image.new("RGB", (623, 801), "white") as image:
                     for page in (1, 2):
                         image.save(job / "pages" / f"page-{page:03d}.png")

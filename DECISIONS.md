@@ -46,3 +46,39 @@ a raster renderer from git history and defining its coordinate/QA contract).
 Revisit only if a target document class cannot be rendered reliably as vector
 PDF plus source-image clips and a concrete reproducible fixture demonstrates
 the gap.
+
+## Retirement of unvendored OCR, unused parsers, dormant splitters, and redundant PNG paths
+
+Accepted 2026-12-08. Four unused or redundant production subsystems are retired
+to keep the vector pipeline lean and verifiable:
+
+1. **Unvendored RapidOCR fallback and `--force-ocr`** (`pipeline.py`, `regions.py`,
+   CLI flags): `rapidocr_onnxruntime` is not vendored or installed in this
+   environment, and PyMuPDF already provides deterministic bounding-box fallback
+   when `pdftotext` fails. Source extraction now relies solely on Poppler with
+   PyMuPDF fallback; OCR-only page detection, `build_ocr_preserve_groups`, and
+   `--force-ocr` are removed.
+2. **`reference_signature` field parser** (`classify.py`, `render_plan.py`,
+   `pipeline.py`): No production caller or validator consumed the parsed author/
+   year/title signature dictionary. Reference detection now uses a lean boolean
+   matcher while keeping reference-continuation semantics intact.
+3. **Dormant splitters and ad-hoc classifiers** (`pipeline.py`, `layout.py`,
+   `render_plan.py`, `classify.py`): `source_paragraph_render_items`,
+   `first_page_title_metadata_render_items`, and the corresponding
+   `source_paragraph` / `title_metadata` layout roles had zero tracked fixture
+   triggers and are retired. Standalone profiler/YAML classifiers in
+   `classify.py` are replaced by compiled code-line patterns.
+4. **Unused QA PNG rendering and PIL clip re-cropping** (`qa_visual.py`,
+   `render_pdf.py`): `render_pdf_pages_to_png` had no production consumers;
+   `qa_visual.generate_visual_qa_report` still validates the output PDF's page
+   count without writing `visual_qa/rendered_png/`. `render_pdf.render_plan_item`
+   clips visual regions directly from the source PDF via PyMuPDF
+   `insert_source_clip` (`get_pixmap` + `insert_image`) instead of re-cropping
+   cached whole-page PNGs with Pillow.
+
+Alternative considered: keeping dormant code behind flags or no-op shims.
+Rejected because dead branches still expand validation surfaces and drift from
+real fixtures. Reversal is straightforward from git history if a concrete
+scanned-PDF or multi-paragraph-split fixture later demonstrates a need; revisit
+only with an offline reproducing fixture and vendored dependencies where
+required.

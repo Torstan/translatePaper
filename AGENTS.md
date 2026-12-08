@@ -57,7 +57,7 @@ The following boundaries apply to both entry points.
   uses complete translation and final-plan operations rather than sequencing
   their internal stages. Reuse existing modules and records; add files, stage
   types, or registries only for demonstrated responsibilities.
-- Cache extraction, OCR, and model calls when their actual inputs justify
+- Cache extraction and model calls when their actual inputs justify
   reuse. Keep final plans and QA reports as traceable artifacts; add automatic
   reuse only when there is evidence of a performance need. Optional QA output
   acceptance remains a policy decision, separate from mandatory checks.

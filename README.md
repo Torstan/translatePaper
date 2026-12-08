@@ -144,10 +144,9 @@ work/jobs/<pdf-stem>/deterministic_quality_report.json
 work/jobs/<pdf-stem>/deterministic_quality_report.md
 ```
 
-Visual QA writes rendered PNGs and reports to:
+Visual QA validates the output PDF page count and writes reports to:
 
 ```text
-work/jobs/<pdf-stem>/visual_qa/rendered_png/
 work/jobs/<pdf-stem>/visual_qa/visual_qa_report.json
 work/jobs/<pdf-stem>/visual_qa/visual_qa_report.md
 ```

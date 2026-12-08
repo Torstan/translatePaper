@@ -127,8 +127,6 @@ class DocumentExecutionTests(unittest.TestCase):
             with (
                 patch.object(pipeline, "ensure_assets") as assets,
                 patch.object(pipeline, "parse_bbox", return_value=fresh),
-                patch.object(pipeline, "should_use_ocr", return_value=False),
-                patch.object(pipeline, "text_extraction_looks_garbled", return_value=False),
             ):
                 first = pipeline.load_or_build_source_pages(source, 200, job)
                 self.assertEqual(first[0][0]["id"], "fresh")
@@ -160,7 +158,7 @@ class DocumentExecutionTests(unittest.TestCase):
             ]]
             (job / "source_pages.json").write_text(json.dumps(pages))
             (job / "source_cache_key.txt").write_text(
-                pipeline.source_cache_key(source, 200, 1, 0, False)
+                pipeline.source_cache_key(source, 200, 1, 0)
             )
             raw = {"p001b0001": "未完成，并且", "p002b0001": "的操作。后续句子。"}
 
@@ -266,7 +264,7 @@ class DocumentExecutionTests(unittest.TestCase):
                 }] for page in (1, 2, 3)]
                 (job / "source_pages.json").write_text(json.dumps(pages))
                 (job / "source_cache_key.txt").write_text(
-                    pipeline.source_cache_key(source, 200, 2, 3, False)
+                    pipeline.source_cache_key(source, 200, 2, 3)
                 )
                 requested_ids, backtranslation_ids = [], []
 

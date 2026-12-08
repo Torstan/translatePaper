@@ -9,16 +9,9 @@ from translation_batch import chunk_items_by_chars, execute_json_task, items_obj
 
 
 def normalize_english(text: str) -> str:
-    text = text.lower()
-    text = text.replace("’", "'").replace("“", '"').replace("”", '"')
+    text = text.lower().replace("’", "'").replace("“", '"').replace("”", '"')
     text = re.sub(r"\s+", " ", text)
-    text = re.sub(r"\s*([,.;:!?()])\s*", r"\1", text)
-    return text.strip()
-
-
-def make_schema(path: Path):
-    schema = items_object_schema(["id", "back_translation"])
-    path.write_text(json.dumps(schema, ensure_ascii=False, indent=2), encoding="utf-8")
+    return re.sub(r"\s*([,.;:!?()])\s*", r"\1", text).strip()
 
 
 def make_prompt(batch):
@@ -41,17 +34,9 @@ def make_prompt(batch):
     return intro + "\n" + json.dumps({"items": batch}, ensure_ascii=False, indent=2)
 
 
-def run_backtranslation(
-    items,
-    batch_chars: int,
-    job_dir: Path,
-    *,
-    model: str = "gpt-5.5",
-    reasoning_effort: str = "low",
-    retries: int = 3,
-):
+def run_backtranslation(items, batch_chars: int, job_dir: Path, *, model: str = "gpt-5.5", reasoning_effort: str = "low", retries: int = 3):
     schema_path = job_dir / "backtranslate_schema.json"
-    make_schema(schema_path)
+    schema_path.write_text(json.dumps(items_object_schema(["id", "back_translation"]), ensure_ascii=False, indent=2), encoding="utf-8")
     results = {}
     for idx, batch in enumerate(chunk_items_by_chars(items, batch_chars, "translation"), start=1):
         expected_ids = {item["id"] for item in batch}
@@ -64,26 +49,17 @@ def run_backtranslation(
 
 
 def build_report(original_map, translations, backtranslations):
-    report = []
-    for block_id, zh in translations.items():
-        orig = original_map.get(block_id)
-        back = backtranslations.get(block_id, "")
-        if not orig:
-            continue
-        score = difflib.SequenceMatcher(
-            None,
-            normalize_english(orig),
-            normalize_english(back),
-        ).ratio()
-        report.append(
-            {
-                "id": block_id,
-                "score": round(score, 4),
-                "original": orig,
-                "translation": zh,
-                "back_translation": back,
-            }
-        )
+    report = [
+        {
+            "id": block_id,
+            "score": round(difflib.SequenceMatcher(None, normalize_english(orig), normalize_english(backtranslations.get(block_id, ""))).ratio(), 4),
+            "original": orig,
+            "translation": zh,
+            "back_translation": backtranslations.get(block_id, ""),
+        }
+        for block_id, zh in translations.items()
+        if (orig := original_map.get(block_id))
+    ]
     report.sort(key=lambda item: item["score"])
     return report
 
@@ -92,68 +68,41 @@ def classify_block(text: str):
     stripped = text.strip()
     if not stripped:
         return "empty"
-    if re.match(r"^(abstract|introduction|conclusion|references)\b", stripped, re.I):
+    if re.match(r"^(?:abstract|introduction|conclusion|references)\b", stripped, re.I) or (stripped.endswith(":") and len(stripped) <= 120):
         return "section_header"
-    if stripped.endswith(":") and len(stripped) <= 120:
-        return "section_header"
-    if len(stripped) <= 80 and "\n" not in stripped:
-        return "short"
-    return "body"
+    return "short" if len(stripped) <= 80 and "\n" not in stripped else "body"
 
 
 def choose_items_for_qa(original_map, translations, mode: str, sample_size: int):
     all_items = [{"id": block_id, "translation": text} for block_id, text in translations.items()]
     if mode == "all" or len(all_items) <= sample_size:
         return all_items
-
     scored = []
     for block_id, text in translations.items():
         original = original_map.get(block_id, "")
         page_match = re.match(r"p(\d{3})b", block_id)
         page_num = int(page_match.group(1)) if page_match else 0
         block_type = classify_block(original)
-        priority = 0
-        if page_num <= 2:
-            priority += 5
-        if block_type == "section_header":
-            priority += 4
-        elif block_type == "short":
-            priority += 2
-        if "abstract" in original.lower():
-            priority += 4
+        priority = (5 if page_num <= 2 else 0) + (4 if block_type == "section_header" else 2 if block_type == "short" else 0) + (4 if "abstract" in original.lower() else 0)
         scored.append((priority, len(original), page_num, block_id, text))
-
     scored.sort(key=lambda item: (-item[0], item[2], item[1], item[3]))
-    chosen = []
-    chosen_ids = set()
     head_count = min(sample_size // 2, len(scored))
-    for _, _, _, block_id, text in scored[:head_count]:
-        chosen.append({"id": block_id, "translation": text})
-        chosen_ids.add(block_id)
-
+    chosen = [{"id": item[3], "translation": item[4]} for item in scored[:head_count]]
+    chosen_ids = {item["id"] for item in chosen}
     if len(chosen) < sample_size:
         remaining = [item for item in scored if item[3] not in chosen_ids]
         stride = max(1, math.ceil(len(remaining) / max(1, sample_size - len(chosen))))
-        for item in remaining[::stride]:
-            chosen.append({"id": item[3], "translation": item[4]})
-            if len(chosen) >= sample_size:
-                break
+        chosen.extend({"id": item[3], "translation": item[4]} for item in remaining[::stride][: sample_size - len(chosen)])
     return chosen
 
 
 def write_markdown(report, path: Path):
     lines = ["# Back-Translation QA Report", ""]
     for item in report[:20]:
-        lines.extend(
-            [
-                f"## {item['id']}  score={item['score']}",
-                "",
-                f"Original: {item['original']}",
-                "",
-                f"Chinese: {item['translation']}",
-                "",
-                f"Back translation: {item['back_translation']}",
-                "",
-            ]
-        )
+        lines.extend([
+            f"## {item['id']}  score={item['score']}", "",
+            f"Original: {item['original']}", "",
+            f"Chinese: {item['translation']}", "",
+            f"Back translation: {item['back_translation']}", "",
+        ])
     path.write_text("\n".join(lines), encoding="utf-8")

@@ -23,24 +23,24 @@ class TranslationBatch:
 
 def backup_if_exists(path: Path, label: str):
     if path.exists():
-        backup = path.with_name(f"{path.stem}.{label}-{int(time.time())}{path.suffix}")
-        shutil.copy2(path, backup)
+        shutil.copy2(path, path.with_name(f"{path.stem}.{label}-{int(time.time())}{path.suffix}"))
+
+
+def _atomic_write_json(path: Path, payload) -> None:
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def run_batches(
     batches: list[TranslationBatch], job_paths, *, model: str,
-    reasoning_effort: str = "low", retries: int = 3, workers: int = 1,
-    retranslate: bool = False,
+    reasoning_effort: str = "low", retries: int = 3, workers: int = 1, retranslate: bool = False,
 ) -> dict[str, str]:
     """Resume only batches whose validated response matches the actual request."""
     cache_path = job_paths["translations_path"]
     request_cache_path = cache_path.with_name(f"{cache_path.stem}.cache.json")
-    request_keys = {
-        batch.prefix: translation_request_key(batch, model, reasoning_effort)
-        for batch in batches
-    }
-    translations = {}
-    cached_requests = {}
+    request_keys = {b.prefix: translation_request_key(b, model, reasoning_effort) for b in batches}
+    translations, cached_requests = {}, {}
     if retranslate:
         backup_if_exists(cache_path, "backup")
         backup_if_exists(request_cache_path, "backup")
@@ -53,15 +53,13 @@ def run_batches(
         except (OSError, ValueError):
             pass
 
-    accepted_requests = {}
-    todo = []
+    accepted_requests, todo = {}, []
     for batch in batches:
         key = request_keys[batch.prefix]
         cached = cached_requests.get(key)
         try:
             result = validate_translation_payload(
-                {"items": [{"id": block_id, "translation": value}
-                           for block_id, value in cached.items()]},
+                {"items": [{"id": bid, "translation": val} for bid, val in cached.items()]},
                 {item["id"] for item in batch.items},
             ) if isinstance(cached, dict) else None
         except ValueError:
@@ -73,27 +71,24 @@ def run_batches(
             translations.update(result)
 
     def save_cache() -> None:
-        temporary = cache_path.with_name(f"{cache_path.name}.tmp")
-        temporary.write_text(json.dumps(translations, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(cache_path)
-        request_temporary = request_cache_path.with_name(f"{request_cache_path.name}.tmp")
-        request_temporary.write_text(json.dumps(accepted_requests, ensure_ascii=False, indent=2), encoding="utf-8")
-        request_temporary.replace(request_cache_path)
+        _atomic_write_json(cache_path, translations)
+        _atomic_write_json(request_cache_path, accepted_requests)
 
     if not todo:
         if batches:
             save_cache()
         return translations
-    write_schema(job_paths["schema_path"])
+    job_paths["schema_path"].write_text(json.dumps(translation_schema(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     def execute(batch):
-        return execute_translation_batch(
-            batch.items, job_paths["job_dir"], batch.prefix, job_paths["schema_path"],
+        expected_ids = {item["id"] for item in batch.items}
+        return execute_json_task(
+            make_prompt(batch.items), job_paths["job_dir"], batch.prefix, job_paths["schema_path"],
+            validate=lambda payload: validate_translation_payload(payload, expected_ids),
             model=model, reasoning_effort=reasoning_effort, retries=retries,
         )
 
     def save(batch, result):
-        # Only this coordinator writes the cache; workers produce independent results.
         accepted_requests[request_keys[batch.prefix]] = result
         translations.update(result)
         save_cache()
@@ -130,20 +125,16 @@ def items_object_schema(fields: list[str]) -> dict:
 
 def json_request_key(prompt: str, schema: dict, model: str, reasoning_effort: str) -> str:
     request = {"prompt": prompt, "schema": schema, "model": model, "reasoning_effort": reasoning_effort}
-    encoded = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def chunk_items_by_chars(items: list[dict], max_chars: int, text_key: str) -> list[list[dict]]:
-    chunks: list[list[dict]] = []
-    current: list[dict] = []
-    current_chars = 0
+    chunks, current, current_chars = [], [], 0
     for item in items:
         item_chars = len(item[text_key])
         if current and current_chars + item_chars > max_chars:
             chunks.append(current)
-            current = []
-            current_chars = 0
+            current, current_chars = [], 0
         current.append(item)
         current_chars += item_chars
     if current:
@@ -158,9 +149,6 @@ def translation_schema() -> dict:
 def translation_request_key(batch: TranslationBatch, model: str, reasoning_effort: str) -> str:
     return json_request_key(make_prompt(batch.items), translation_schema(), model, reasoning_effort)
 
-
-def write_schema(path: Path):
-    path.write_text(json.dumps(translation_schema(), ensure_ascii=False, indent=2), encoding="utf-8")
 
 def make_prompt(batch):
     glossary = textwrap.dedent(
@@ -203,13 +191,11 @@ def make_prompt(batch):
         待翻译条目如下：
         """
     ).strip()
-    payload = {"items": batch}
-    return glossary + "\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+    return glossary + "\n" + json.dumps({"items": batch}, ensure_ascii=False, indent=2)
+
 
 def normalize_translation(text: str) -> str:
-    text = text.strip()
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text
+    return re.sub(r"\n{3,}", "\n\n", text.strip())
 
 
 def validate_text_items(payload, expected_ids: set[str], field: str, normalize: Callable[[str], str]) -> dict[str, str]:
@@ -239,39 +225,13 @@ def validate_translation_payload(payload, expected_ids: set[str]) -> dict[str, s
     return validate_text_items(payload, expected_ids, "translation", normalize_translation)
 
 
-def execute_translation_batch(
-    items: list[dict],
-    job_dir: Path,
-    prefix: str,
-    schema_path: Path,
-    *,
-    model: str,
-    reasoning_effort: str = "low",
-    retries: int = 3,
-) -> dict[str, str]:
-    expected_ids = {item["id"] for item in items}
-    return execute_json_task(
-        make_prompt(items), job_dir, prefix, schema_path,
-        validate=lambda payload: validate_translation_payload(payload, expected_ids),
-        model=model, reasoning_effort=reasoning_effort, retries=retries,
-    )
-
-
 def execute_json_task(
-    prompt: str,
-    job_dir: Path,
-    prefix: str,
-    schema_path: Path,
-    *,
-    validate: Callable[[object], dict],
-    model: str,
-    reasoning_effort: str = "low",
-    retries: int = 3,
+    prompt: str, job_dir: Path, prefix: str, schema_path: Path, *,
+    validate: Callable[[object], dict], model: str, reasoning_effort: str = "low", retries: int = 3,
 ) -> dict:
     """Own command execution and fresh output; tasks own their payload contract."""
     (job_dir / f"{prefix}.prompt.txt").write_text(prompt, encoding="utf-8")
-    out_path = job_dir / f"{prefix}.out.json"
-    log_path = job_dir / f"{prefix}.log.txt"
+    out_path, log_path = job_dir / f"{prefix}.out.json", job_dir / f"{prefix}.log.txt"
     command = [
         "codex", "exec", "--skip-git-repo-check", "-m", model,
         "-c", f"model_reasoning_effort='{reasoning_effort}'",
@@ -280,17 +240,12 @@ def execute_json_task(
         "--output-schema", str(schema_path), "-o", str(out_path), "-",
     ]
     for attempt in range(1, retries + 1):
-        # A successful exit without fresh output must not accept an older attempt.
         out_path.unlink(missing_ok=True)
-        proc = subprocess.run(
-            command, input=prompt, text=True, cwd=TOOL_ROOT,
-            capture_output=True, check=False,
-        )
+        proc = subprocess.run(command, input=prompt, text=True, cwd=TOOL_ROOT, capture_output=True, check=False)
         log = proc.stdout + "\n\nSTDERR\n" + proc.stderr
         if proc.returncode == 0 and out_path.exists():
             try:
-                payload = json.loads(out_path.read_text(encoding="utf-8"))
-                result = validate(payload)
+                result = validate(json.loads(out_path.read_text(encoding="utf-8")))
             except ValueError as exc:
                 log += f"\n\nVALIDATION ERROR\n{exc}\n"
             else:

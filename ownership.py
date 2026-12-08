@@ -13,24 +13,16 @@ COMPONENT_KIND_PAGE_NUMBER = "page_number"
 COMPONENT_KIND_UNKNOWN = "unknown"
 COMPONENT_KIND_DUPLICATE = "duplicate"
 COMPONENT_KIND_SKIP = "skip"
-
 COMPONENT_KINDS = {
-    COMPONENT_KIND_TRANSLATED_TEXT,
-    COMPONENT_KIND_VISUAL,
-    COMPONENT_KIND_REFERENCE,
-    COMPONENT_KIND_HEADER_FOOTER,
-    COMPONENT_KIND_PAGE_NUMBER,
-    COMPONENT_KIND_UNKNOWN,
-    COMPONENT_KIND_DUPLICATE,
-    COMPONENT_KIND_SKIP,
+    COMPONENT_KIND_TRANSLATED_TEXT, COMPONENT_KIND_VISUAL, COMPONENT_KIND_REFERENCE,
+    COMPONENT_KIND_HEADER_FOOTER, COMPONENT_KIND_PAGE_NUMBER, COMPONENT_KIND_UNKNOWN,
+    COMPONENT_KIND_DUPLICATE, COMPONENT_KIND_SKIP,
 }
 NON_DUPLICATE_COMPONENT_KINDS = COMPONENT_KINDS - {COMPONENT_KIND_DUPLICATE, COMPONENT_KIND_SKIP}
-
 CONFIDENCE_DETERMINISTIC = "deterministic"
 CONFIDENCE_INFERRED = "inferred"
 CONFIDENCE_CONSERVATIVE = "conservative"
 CONFIDENCE_LEVELS = {CONFIDENCE_DETERMINISTIC, CONFIDENCE_INFERRED, CONFIDENCE_CONSERVATIVE}
-
 VISUAL_CLASSES = {"figure_region", "table_region", "formula_region", "code_region"}
 HEADER_FOOTER_CLASSES = {"header_footer", "journal_footer"}
 TEXT_RENDER_KINDS = {"translated_text", "original_selectable_text"}
@@ -72,542 +64,285 @@ class OwnershipValidationResult:
         return not self.issues
 
 
-def bbox_to_json(bbox) -> list[float]:
+def _round_box(bbox) -> list[float]:
     return [round(float(value), 3) for value in bbox]
 
 
-def bbox_union(boxes) -> tuple[float, float, float, float]:
-    normalized = [tuple(float(value) for value in box) for box in boxes if box is not None]
+def _box_union(boxes) -> tuple[float, float, float, float]:
+    normalized = [tuple(float(v) for v in box) for box in boxes if box is not None]
     return bounding_box_union(normalized) if normalized else (0.0, 0.0, 0.0, 0.0)
 
 
 def bboxes_are_same_visual_cluster(left, right) -> bool:
-    horizontal = bbox_overlap_width(left, right)
-    if horizontal <= 0:
+    min_w = max(1.0, min(float(left[2]) - float(left[0]), float(right[2]) - float(right[0])))
+    if bbox_overlap_width(left, right) < min_w * 0.45:
         return False
-    min_width = max(1.0, min(float(left[2]) - float(left[0]), float(right[2]) - float(right[0])))
-    if horizontal < min_width * 0.45:
-        return False
-    if bbox_overlap_height(left, right) > 0:
-        return True
-    vertical_gap = max(float(right[1]) - float(left[3]), float(left[1]) - float(right[3]))
-    return 0 <= vertical_gap <= 10.0
+    return bbox_overlap_height(left, right) > 0 or 0 <= max(float(right[1]) - float(left[3]), float(left[1]) - float(right[3])) <= 10.0
 
 
-def page_component_to_json(component: PageComponent) -> dict:
+def page_component_to_json(c: PageComponent) -> dict:
     return {
-        "clip_bbox": None if component.clip_bbox is None else bbox_to_json(component.clip_bbox),
-        "component_id": component.component_id,
-        "component_kind": component.component_kind,
-        "confidence": component.confidence,
-        "parent_component_id": component.parent_component_id,
-        "reason_codes": sorted(str(code) for code in component.reason_codes),
-        "source_bbox": bbox_to_json(component.source_bbox),
-        "source_ids": sorted(str(source_id) for source_id in component.source_ids),
+        "clip_bbox": None if c.clip_bbox is None else _round_box(c.clip_bbox),
+        "component_id": c.component_id, "component_kind": c.component_kind, "confidence": c.confidence,
+        "parent_component_id": c.parent_component_id, "reason_codes": sorted(str(r) for r in c.reason_codes),
+        "source_bbox": _round_box(c.source_bbox), "source_ids": sorted(str(s) for s in c.source_ids),
     }
 
 
 def ownership_issue_to_json(issue: OwnershipIssue) -> dict:
     return {
-        "bboxes": [bbox_to_json(box) for box in issue.bboxes],
-        "component_ids": sorted(str(component_id) for component_id in issue.component_ids),
-        "issue_code": issue.issue_code,
-        "message": issue.message,
-        "page_num": int(issue.page_num),
-        "severity": issue.severity,
-        "source_ids": sorted(str(source_id) for source_id in issue.source_ids),
+        "bboxes": [_round_box(b) for b in issue.bboxes],
+        "component_ids": sorted(str(c) for c in issue.component_ids),
+        "issue_code": issue.issue_code, "message": issue.message, "page_num": int(issue.page_num),
+        "severity": issue.severity, "source_ids": sorted(str(s) for s in issue.source_ids),
     }
 
 
 def ownership_validation_to_json(result: OwnershipValidationResult) -> dict:
-    return {"ok": not result.issues, "issues": [ownership_issue_to_json(issue) for issue in result.issues]}
+    return {"ok": not result.issues, "issues": [ownership_issue_to_json(i) for i in result.issues]}
 
 
 def components_to_json(components: list[PageComponent]) -> list[dict]:
-    return [page_component_to_json(component) for component in sorted(components, key=lambda item: item.component_id)]
+    return [page_component_to_json(c) for c in sorted(components, key=lambda item: item.component_id)]
 
 
 def ownership_ledger_to_json(page_number: int, components: list[PageComponent]) -> list[dict]:
-    """Derive the export from current components so ownership cannot become stale."""
-    entries = [
-        {
-            "component_id": component.component_id,
-            "component_kind": component.component_kind,
-            "confidence": component.confidence,
-            "page_number": int(page_number),
-            "reason_codes": sorted(str(code) for code in component.reason_codes),
-            "source_id": source_id,
-        }
-        for component in components
-        for source_id in set(component.source_ids)
-    ]
-    return sorted(entries, key=lambda entry: (entry["source_id"], entry["component_id"]))
+    return sorted([
+        {"component_id": c.component_id, "component_kind": c.component_kind, "confidence": c.confidence,
+         "page_number": int(page_number), "reason_codes": sorted(str(r) for r in c.reason_codes), "source_id": sid}
+        for c in components for sid in set(c.source_ids)
+    ], key=lambda entry: (entry["source_id"], entry["component_id"]))
 
 
 def components_by_source_id(components: list[PageComponent]) -> dict[str, list[PageComponent]]:
     result: dict[str, list[PageComponent]] = defaultdict(list)
-    for component in components:
-        for source_id in component.source_ids:
-            result[str(source_id)].append(component)
+    for c in components:
+        for sid in c.source_ids:
+            result[str(sid)].append(c)
     return dict(result)
 
 
-def validate_ownership(page_num: int, blocks, components: list[PageComponent]) -> OwnershipValidationResult:
-    issues: list[OwnershipIssue] = []
-    block_by_id = {str(block["id"]): block for block in blocks if not is_trivial_keep(normalize_text(block.get("text", "")))}
-    non_duplicate_owners: dict[str, list[PageComponent]] = defaultdict(list)
-    explicit_owners: dict[str, list[PageComponent]] = defaultdict(list)
-
-    for component in components:
-        if component.component_kind not in COMPONENT_KINDS:
-            issues.append(
-                OwnershipIssue(
-                    issue_code="invalid_component_kind",
-                    severity="error",
-                    page_num=page_num,
-                    message=f"component {component.component_id} has invalid kind {component.component_kind}",
-                    component_ids=[component.component_id],
-                    bboxes=[component.source_bbox],
-                )
-            )
-            continue
-        if component.confidence not in CONFIDENCE_LEVELS:
-            issues.append(
-                OwnershipIssue(
-                    issue_code="invalid_confidence",
-                    severity="error",
-                    page_num=page_num,
-                    message=f"component {component.component_id} has invalid confidence {component.confidence}",
-                    component_ids=[component.component_id],
-                    bboxes=[component.source_bbox],
-                )
-            )
-        for source_id in sorted(set(str(source_id) for source_id in component.source_ids)):
-            explicit_owners[source_id].append(component)
-            if component.component_kind in NON_DUPLICATE_COMPONENT_KINDS:
-                non_duplicate_owners[source_id].append(component)
-        if component.component_kind == COMPONENT_KIND_VISUAL and component.clip_bbox is not None:
-            if not bbox_contains(component.source_bbox, component.clip_bbox, tolerance=VISUAL_CONTAINMENT_TOLERANCE):
-                issues.append(
-                    OwnershipIssue(
-                        issue_code="visual_clip_undercaptures_source",
-                        severity="warning",
-                        page_num=page_num,
-                        message=f"visual component {component.component_id} clip does not cover its source bbox",
-                        source_ids=sorted(str(source_id) for source_id in component.source_ids),
-                        component_ids=[component.component_id],
-                        bboxes=[component.clip_bbox, component.source_bbox],
-                    )
-                )
-            if REASON_MIXED_VISUAL_BODY_SPLIT not in component.reason_codes:
-                for source_id in sorted(set(str(source_id) for source_id in component.source_ids)):
-                    block = block_by_id.get(source_id)
-                    if block is None:
-                        continue
-                    owned_block_bbox = block_bbox(block)
-                    if bbox_contains(owned_block_bbox, component.clip_bbox, tolerance=VISUAL_CONTAINMENT_TOLERANCE):
-                        continue
-                    issues.append(
-                        OwnershipIssue(
-                            issue_code="visual_clip_undercaptures_owned_block",
-                            severity="warning",
-                            page_num=page_num,
-                            message=f"visual component {component.component_id} clip does not cover owned block {source_id}",
-                            source_ids=[source_id],
-                            component_ids=[component.component_id],
-                            bboxes=[component.clip_bbox, owned_block_bbox],
-                        )
-                    )
-
-    for source_id, block in sorted(block_by_id.items()):
-        if not explicit_owners.get(source_id):
-            issues.append(
-                OwnershipIssue(
-                    issue_code="missing_owner",
-                    severity="error",
-                    page_num=page_num,
-                    message=f"source block {source_id} has no component owner",
-                    source_ids=[source_id],
-                    bboxes=[block_bbox(block)],
-                )
-            )
-            continue
-        owner_components = non_duplicate_owners.get(source_id, [])
-        if len(owner_components) > 1 and _explicit_split_components(owner_components) is None:
-            issues.append(
-                OwnershipIssue(
-                    issue_code="duplicate_owner",
-                    severity="error",
-                    page_num=page_num,
-                    message=f"source block {source_id} has multiple non-duplicate owners",
-                    source_ids=[source_id],
-                    component_ids=sorted(component.component_id for component in owner_components),
-                    bboxes=[block_bbox(block)],
-                )
-            )
-
-    return OwnershipValidationResult(issues=issues)
-
-
-def _next_component_id(page_num: int, index: int) -> str:
-    return f"p{int(page_num):03d}c{int(index):04d}"
-
-
-def _make_component(
-    page_num: int,
-    index: int,
-    component_kind: str,
-    source_ids: list[str],
-    block_by_id: dict[str, dict],
-    *,
-    source_bbox=None,
-    clip_bbox=None,
-    confidence=CONFIDENCE_INFERRED,
-    reason_codes=None,
-    parent_component_id="",
-) -> PageComponent:
-    unique_ids = sorted({str(source_id) for source_id in source_ids if str(source_id) in block_by_id})
-    owned_source_bbox = (
-        bbox_union(block_bbox(block_by_id[source_id]) for source_id in unique_ids)
-        if source_bbox is None
-        else tuple(float(value) for value in source_bbox)
-    )
-    return PageComponent(
-        component_id=_next_component_id(page_num, index),
-        component_kind=component_kind,
-        source_ids=unique_ids,
-        source_bbox=owned_source_bbox,
-        clip_bbox=None if clip_bbox is None else tuple(float(value) for value in clip_bbox),
-        confidence=confidence,
-        reason_codes=sorted(str(code) for code in (reason_codes or [])),
-        parent_component_id=parent_component_id,
+def _allowed_visual_text_split(visual: PageComponent, text: PageComponent) -> bool:
+    return (
+        visual.component_kind == COMPONENT_KIND_VISUAL
+        and text.component_kind == COMPONENT_KIND_TRANSLATED_TEXT
+        and REASON_MIXED_VISUAL_BODY_SPLIT in visual.reason_codes
+        and REASON_MIXED_VISUAL_BODY_SPLIT in text.reason_codes
+        and text.parent_component_id == visual.component_id
     )
 
 
 def _explicit_split_components(components: list[PageComponent]) -> tuple[PageComponent, PageComponent] | None:
     if len(components) != 2:
         return None
-    visual, text = components
-    if text.component_kind == COMPONENT_KIND_VISUAL:
-        visual, text = text, visual
+    visual, text = components if components[0].component_kind == COMPONENT_KIND_VISUAL else (components[1], components[0])
     if visual.parent_component_id or not _allowed_visual_text_split(visual, text):
         return None
-    if bbox_overlap_height(visual.source_bbox, text.source_bbox) > MIXED_SPLIT_SOURCE_BOUNDARY_TOLERANCE:
-        return None
-    return visual, text
+    return (visual, text) if bbox_overlap_height(visual.source_bbox, text.source_bbox) <= MIXED_SPLIT_SOURCE_BOUNDARY_TOLERANCE else None
 
 
 def _split_render_items_match_components(source_id: str, image_items, text_items, components: list[PageComponent]) -> bool:
     split = _explicit_split_components(components)
     if split is None:
         return False
-    visual_component, text_component = split
-    source_image_items = [item for item in image_items if source_id in item.source_ids]
-    source_text_items = [item for item in text_items if source_id in item.source_ids]
-    if not source_image_items or not source_text_items:
+    visual, text = split
+    src_imgs = [i for i in image_items if source_id in i.source_ids]
+    src_txts = [i for i in text_items if source_id in i.source_ids]
+    if not src_imgs or not src_txts:
         return False
-    visual_box = visual_component.clip_bbox or visual_component.source_bbox
-    for item in source_image_items:
-        if item.component_id != visual_component.component_id:
-            return False
-        if item.component_kind != COMPONENT_KIND_VISUAL:
-            return False
-        if not bbox_contains(item.bbox, visual_box, tolerance=1.0):
-            return False
-    for item in source_text_items:
-        if item.component_id != text_component.component_id:
-            return False
-        if item.component_kind != COMPONENT_KIND_TRANSLATED_TEXT:
-            return False
-        if not bbox_contains(item.bbox, text_component.source_bbox, tolerance=MIXED_SPLIT_TEXT_LAYOUT_TOLERANCE):
-            return False
-    return True
+    vbox = visual.clip_bbox or visual.source_bbox
+    return (
+        all(i.component_id == visual.component_id and i.component_kind == COMPONENT_KIND_VISUAL and bbox_contains(i.bbox, vbox, tolerance=1.0) for i in src_imgs)
+        and all(i.component_id == text.component_id and i.component_kind == COMPONENT_KIND_TRANSLATED_TEXT and bbox_contains(i.bbox, text.source_bbox, tolerance=MIXED_SPLIT_TEXT_LAYOUT_TOLERANCE) for i in src_txts)
+    )
 
 
-def _allowed_visual_text_split(visual_component: PageComponent, text_component: PageComponent) -> bool:
-    if visual_component.component_kind != COMPONENT_KIND_VISUAL:
-        return False
-    if text_component.component_kind != COMPONENT_KIND_TRANSLATED_TEXT:
-        return False
-    if REASON_MIXED_VISUAL_BODY_SPLIT not in visual_component.reason_codes:
-        return False
-    if REASON_MIXED_VISUAL_BODY_SPLIT not in text_component.reason_codes:
-        return False
-    return text_component.parent_component_id == visual_component.component_id
+def validate_ownership(page_num: int, blocks, components: list[PageComponent]) -> OwnershipValidationResult:
+    issues: list[OwnershipIssue] = []
+
+    def add(code, severity, message, source_ids=(), component_ids=(), bboxes=()):
+        issues.append(OwnershipIssue(code, severity, page_num, message, list(source_ids), list(component_ids), list(bboxes)))
+
+    block_by_id = {str(b["id"]): b for b in blocks if not is_trivial_keep(normalize_text(b.get("text", "")))}
+    non_dup_owners: dict[str, list[PageComponent]] = defaultdict(list)
+    explicit_owners: dict[str, list[PageComponent]] = defaultdict(list)
+
+    for c in components:
+        if c.component_kind not in COMPONENT_KINDS:
+            add("invalid_component_kind", "error", f"component {c.component_id} has invalid kind {c.component_kind}", component_ids=[c.component_id], bboxes=[c.source_bbox])
+            continue
+        if c.confidence not in CONFIDENCE_LEVELS:
+            add("invalid_confidence", "error", f"component {c.component_id} has invalid confidence {c.confidence}", component_ids=[c.component_id], bboxes=[c.source_bbox])
+        sorted_ids = sorted({str(s) for s in c.source_ids})
+        for sid in sorted_ids:
+            explicit_owners[sid].append(c)
+            if c.component_kind in NON_DUPLICATE_COMPONENT_KINDS:
+                non_dup_owners[sid].append(c)
+        if c.component_kind == COMPONENT_KIND_VISUAL and c.clip_bbox is not None:
+            if not bbox_contains(c.source_bbox, c.clip_bbox, tolerance=VISUAL_CONTAINMENT_TOLERANCE):
+                add("visual_clip_undercaptures_source", "warning", f"visual component {c.component_id} clip does not cover its source bbox",
+                    source_ids=sorted_ids, component_ids=[c.component_id], bboxes=[c.clip_bbox, c.source_bbox])
+            if REASON_MIXED_VISUAL_BODY_SPLIT not in c.reason_codes:
+                for sid in sorted_ids:
+                    if (blk := block_by_id.get(sid)) is not None and not bbox_contains(box := block_bbox(blk), c.clip_bbox, tolerance=VISUAL_CONTAINMENT_TOLERANCE):
+                        add("visual_clip_undercaptures_owned_block", "warning", f"visual component {c.component_id} clip does not cover owned block {sid}",
+                            source_ids=[sid], component_ids=[c.component_id], bboxes=[c.clip_bbox, box])
+
+    for sid, blk in sorted(block_by_id.items()):
+        if not explicit_owners.get(sid):
+            add("missing_owner", "error", f"source block {sid} has no component owner", source_ids=[sid], bboxes=[block_bbox(blk)])
+        elif len(owners := non_dup_owners.get(sid, [])) > 1 and _explicit_split_components(owners) is None:
+            add("duplicate_owner", "error", f"source block {sid} has multiple non-duplicate owners",
+                source_ids=[sid], component_ids=sorted(c.component_id for c in owners), bboxes=[block_bbox(blk)])
+    return OwnershipValidationResult(issues=issues)
+
+
+def _make_component(page_num: int, index: int, kind: str, source_ids, block_by_id, *, source_bbox=None, clip_bbox=None, confidence=CONFIDENCE_INFERRED, reason_codes=(), parent_component_id="") -> PageComponent:
+    unique_ids = sorted({str(s) for s in source_ids if str(s) in block_by_id})
+    sbox = _box_union(block_bbox(block_by_id[s]) for s in unique_ids) if source_bbox is None else tuple(float(v) for v in source_bbox)
+    return PageComponent(
+        f"p{int(page_num):03d}c{int(index):04d}", kind, unique_ids, sbox,
+        None if clip_bbox is None else tuple(float(v) for v in clip_bbox),
+        confidence, sorted(str(c) for c in reason_codes), parent_component_id,
+    )
 
 
 def merge_visual_regions(regions: list[dict]) -> list[dict]:
     merged: list[dict] = []
     for region in regions:
-        current = dict(region)
-        current["source_ids"] = sorted({str(source_id) for source_id in current.get("source_ids", [])})
-        current_bbox = current.get("source_bbox") or current.get("bbox")
-        if current_bbox is not None:
-            current["source_bbox"] = tuple(float(value) for value in current_bbox)
-        if current.get("bbox") is not None:
-            current["bbox"] = tuple(float(value) for value in current["bbox"])
-        if current.get("mixed_body_bbox") is not None:
-            current["mixed_body_bbox"] = tuple(float(value) for value in current["mixed_body_bbox"])
-        if current.get("mixed_body_source_ids") is not None:
-            current["mixed_body_source_ids"] = sorted(
-                {str(source_id) for source_id in current.get("mixed_body_source_ids", [])}
-            )
-
-        merged_into_existing = False
-        for existing in merged:
-            existing_bbox = existing.get("source_bbox") or existing.get("bbox")
-            candidate_bbox = current.get("source_bbox") or current.get("bbox")
-            if existing_bbox is None or candidate_bbox is None:
-                continue
-            if not bboxes_are_same_visual_cluster(existing_bbox, candidate_bbox):
-                continue
-            existing["source_ids"] = sorted(set(existing.get("source_ids", [])) | set(current.get("source_ids", [])))
-            if existing.get("mixed_body_source_ids") is not None or current.get("mixed_body_source_ids") is not None:
-                existing["mixed_body_source_ids"] = sorted(
-                    set(existing.get("mixed_body_source_ids", [])) | set(current.get("mixed_body_source_ids", []))
-                )
-            existing["source_bbox"] = bbox_union([existing_bbox, candidate_bbox])
-            if existing.get("bbox") is not None or current.get("bbox") is not None:
-                existing["bbox"] = bbox_union(
-                    [
-                        existing.get("bbox") or existing["source_bbox"],
-                        current.get("bbox") or current["source_bbox"],
-                    ]
-                )
-            if existing.get("mixed_body_bbox") is not None or current.get("mixed_body_bbox") is not None:
-                body_boxes = [
-                    box
-                    for box in (existing.get("mixed_body_bbox"), current.get("mixed_body_bbox"))
-                    if box is not None
-                ]
-                existing["mixed_body_bbox"] = bbox_union(body_boxes)
-            merged_into_existing = True
-            break
-        if not merged_into_existing:
-            merged.append(current)
+        cur = dict(region)
+        cur["source_ids"] = sorted({str(s) for s in cur.get("source_ids", [])})
+        if (sbox := cur.get("source_bbox") or cur.get("bbox")) is not None:
+            cur["source_bbox"] = tuple(float(v) for v in sbox)
+        for key in ("bbox", "mixed_body_bbox"):
+            if cur.get(key) is not None:
+                cur[key] = tuple(float(v) for v in cur[key])
+        if cur.get("mixed_body_source_ids") is not None:
+            cur["mixed_body_source_ids"] = sorted({str(s) for s in cur["mixed_body_source_ids"]})
+        target = next((
+            ex for ex in merged
+            if (ex_box := ex.get("source_bbox") or ex.get("bbox")) is not None
+            and (c_box := cur.get("source_bbox") or cur.get("bbox")) is not None
+            and bboxes_are_same_visual_cluster(ex_box, c_box)
+        ), None)
+        if target is None:
+            merged.append(cur)
+            continue
+        target["source_ids"] = sorted(set(target.get("source_ids", [])) | set(cur["source_ids"]))
+        if target.get("mixed_body_source_ids") is not None or cur.get("mixed_body_source_ids") is not None:
+            target["mixed_body_source_ids"] = sorted(set(target.get("mixed_body_source_ids", [])) | set(cur.get("mixed_body_source_ids", [])))
+        target["source_bbox"] = _box_union([target.get("source_bbox") or target.get("bbox"), cur.get("source_bbox") or cur.get("bbox")])
+        if target.get("bbox") is not None or cur.get("bbox") is not None:
+            target["bbox"] = _box_union([target.get("bbox") or target["source_bbox"], cur.get("bbox") or cur["source_bbox"]])
+        if target.get("mixed_body_bbox") is not None or cur.get("mixed_body_bbox") is not None:
+            target["mixed_body_bbox"] = _box_union([target.get("mixed_body_bbox"), cur.get("mixed_body_bbox")])
     return merged
 
 
-def build_page_components(
-    page_num: int,
-    blocks,
-    classes: dict[str, str],
-    *,
-    visual_regions: list[dict],
-    duplicate_ids: set[str] | None = None,
-    skip_ids: set[str] | None = None,
-) -> list[PageComponent]:
-    visual_regions = merge_visual_regions(visual_regions)
-    duplicate_ids = set(duplicate_ids or ())
-    skip_ids = set(skip_ids or ())
-
-    block_by_id = {str(block["id"]): block for block in blocks}
+def build_page_components(page_num: int, blocks, classes: dict[str, str], *, visual_regions: list[dict], duplicate_ids: set[str] | None = None, skip_ids: set[str] | None = None) -> list[PageComponent]:
+    duplicate_ids, skip_ids = set(duplicate_ids or ()), set(skip_ids or ())
+    block_by_id = {str(b["id"]): b for b in blocks}
     assigned: set[str] = set()
     components: list[PageComponent] = []
-    component_index = 1
-
-    for region in visual_regions:
-        source_ids = {str(source_id) for source_id in region.get("source_ids", []) if str(source_id) in block_by_id}
-        mixed_body_source_ids = {
-            str(source_id)
-            for source_id in region.get("mixed_body_source_ids", [])
-            if str(source_id) in block_by_id
-        }
-        source_ids = sorted(source_ids - duplicate_ids)
-        if not source_ids:
+    idx = 1
+    for region in merge_visual_regions(visual_regions):
+        sids = sorted({str(s) for s in region.get("source_ids", []) if str(s) in block_by_id} - duplicate_ids)
+        if not sids:
             continue
-        clip_bbox = tuple(region.get("bbox")) if region.get("bbox") else bbox_union(block_bbox(block_by_id[source_id]) for source_id in source_ids)
-        source_bbox = tuple(region.get("source_bbox")) if region.get("source_bbox") else bbox_union(
-            block_bbox(block_by_id[source_id]) for source_id in source_ids
+        mixed_ids = sorted({str(s) for s in region.get("mixed_body_source_ids", []) if str(s) in block_by_id})
+        default_box = _box_union(block_bbox(block_by_id[s]) for s in sids)
+        reasons = [str(region.get("kind") or "visual_region"), "visual_region"] + ([REASON_MIXED_VISUAL_BODY_SPLIT] if mixed_ids else [])
+        visual = _make_component(
+            page_num, idx, COMPONENT_KIND_VISUAL, sids, block_by_id,
+            source_bbox=tuple(region["source_bbox"]) if region.get("source_bbox") else default_box,
+            clip_bbox=tuple(region["bbox"]) if region.get("bbox") else default_box,
+            confidence=CONFIDENCE_CONSERVATIVE, reason_codes=reasons,
         )
-        visual_reason_codes = [str(region.get("kind") or "visual_region"), "visual_region"]
-        if mixed_body_source_ids:
-            visual_reason_codes.append(REASON_MIXED_VISUAL_BODY_SPLIT)
-        visual_component = _make_component(
-            page_num,
-            component_index,
-            COMPONENT_KIND_VISUAL,
-            source_ids,
-            block_by_id,
-            source_bbox=source_bbox,
-            clip_bbox=clip_bbox,
-            confidence=CONFIDENCE_CONSERVATIVE,
-            reason_codes=visual_reason_codes,
-        )
-        components.append(visual_component)
-        component_index += 1
-        if mixed_body_source_ids:
-            body_bbox = tuple(region.get("mixed_body_bbox")) if region.get("mixed_body_bbox") else bbox_union(
-                block_bbox(block_by_id[source_id]) for source_id in mixed_body_source_ids
-            )
-            components.append(
-                _make_component(
-                    page_num,
-                    component_index,
-                    COMPONENT_KIND_TRANSLATED_TEXT,
-                    sorted(mixed_body_source_ids),
-                    block_by_id,
-                    source_bbox=body_bbox,
-                    clip_bbox=None,
-                    confidence=CONFIDENCE_INFERRED,
-                    reason_codes=["body", REASON_MIXED_VISUAL_BODY_SPLIT],
-                    parent_component_id=visual_component.component_id,
-                )
-            )
-            component_index += 1
-        assigned.update(source_ids)
+        components.append(visual)
+        idx += 1
+        if mixed_ids:
+            body_box = tuple(region["mixed_body_bbox"]) if region.get("mixed_body_bbox") else _box_union(block_bbox(block_by_id[s]) for s in mixed_ids)
+            components.append(_make_component(
+                page_num, idx, COMPONENT_KIND_TRANSLATED_TEXT, mixed_ids, block_by_id,
+                source_bbox=body_box, confidence=CONFIDENCE_INFERRED,
+                reason_codes=["body", REASON_MIXED_VISUAL_BODY_SPLIT], parent_component_id=visual.component_id,
+            ))
+            idx += 1
+        assigned.update(sids)
 
     for block in blocks:
-        source_id = str(block["id"])
-        if source_id in assigned:
+        sid = str(block["id"])
+        if sid in assigned:
             continue
-        classification = classes.get(source_id, "unknown")
-        if source_id in duplicate_ids:
-            component_kind = COMPONENT_KIND_DUPLICATE
-            confidence = CONFIDENCE_DETERMINISTIC
-            reason_codes = ["duplicated_extraction"]
-        elif source_id in skip_ids:
-            component_kind = COMPONENT_KIND_SKIP
-            confidence = CONFIDENCE_DETERMINISTIC
-            reason_codes = ["skip_explicitly"]
-        elif classification == "page_number":
-            component_kind = COMPONENT_KIND_PAGE_NUMBER
-            confidence = CONFIDENCE_DETERMINISTIC
-            reason_codes = ["page_number"]
-        elif classification in HEADER_FOOTER_CLASSES:
-            component_kind = COMPONENT_KIND_HEADER_FOOTER
-            confidence = CONFIDENCE_DETERMINISTIC
-            reason_codes = [classification]
-        elif classification == "reference":
-            component_kind = COMPONENT_KIND_REFERENCE
-            confidence = CONFIDENCE_INFERRED
-            reason_codes = ["reference"]
-        elif classification in NORMAL_TRANSLATED_CLASSES:
-            component_kind = COMPONENT_KIND_TRANSLATED_TEXT
-            confidence = CONFIDENCE_INFERRED
-            reason_codes = [classification]
-        elif classification in VISUAL_CLASSES:
-            component_kind = COMPONENT_KIND_VISUAL
-            confidence = CONFIDENCE_CONSERVATIVE
-            reason_codes = [classification, "visual_classification"]
+        cls = classes.get(sid, "unknown")
+        if sid in duplicate_ids:
+            spec = (COMPONENT_KIND_DUPLICATE, CONFIDENCE_DETERMINISTIC, ["duplicated_extraction"])
+        elif sid in skip_ids:
+            spec = (COMPONENT_KIND_SKIP, CONFIDENCE_DETERMINISTIC, ["skip_explicitly"])
+        elif cls == "page_number":
+            spec = (COMPONENT_KIND_PAGE_NUMBER, CONFIDENCE_DETERMINISTIC, ["page_number"])
+        elif cls in HEADER_FOOTER_CLASSES:
+            spec = (COMPONENT_KIND_HEADER_FOOTER, CONFIDENCE_DETERMINISTIC, [cls])
+        elif cls == "reference":
+            spec = (COMPONENT_KIND_REFERENCE, CONFIDENCE_INFERRED, ["reference"])
+        elif cls in NORMAL_TRANSLATED_CLASSES:
+            spec = (COMPONENT_KIND_TRANSLATED_TEXT, CONFIDENCE_INFERRED, [cls])
+        elif cls in VISUAL_CLASSES:
+            spec = (COMPONENT_KIND_VISUAL, CONFIDENCE_CONSERVATIVE, [cls, "visual_classification"])
         elif is_trivial_keep(normalize_text(block.get("text", ""))):
-            component_kind = COMPONENT_KIND_SKIP
-            confidence = CONFIDENCE_DETERMINISTIC
-            reason_codes = ["trivial_block"]
+            spec = (COMPONENT_KIND_SKIP, CONFIDENCE_DETERMINISTIC, ["trivial_block"])
         else:
-            component_kind = COMPONENT_KIND_UNKNOWN
-            confidence = CONFIDENCE_CONSERVATIVE
-            reason_codes = [classification, "unknown_preserve"]
-
-        components.append(
-            _make_component(
-                page_num,
-                component_index,
-                component_kind,
-                [source_id],
-                block_by_id,
-                clip_bbox=None,
-                confidence=confidence,
-                reason_codes=reason_codes,
-            )
-        )
-        component_index += 1
-        assigned.add(source_id)
-
+            spec = (COMPONENT_KIND_UNKNOWN, CONFIDENCE_CONSERVATIVE, [cls, "unknown_preserve"])
+        components.append(_make_component(page_num, idx, spec[0], [sid], block_by_id, confidence=spec[1], reason_codes=spec[2]))
+        idx += 1
+        assigned.add(sid)
     return components
 
 
-def validate_render_layer_exclusivity(
-    plan,
-    components: list[PageComponent],
-) -> OwnershipValidationResult:
+def validate_render_layer_exclusivity(plan, components: list[PageComponent]) -> OwnershipValidationResult:
     from render_plan import bbox_significantly_overlaps_protected
 
-    page_num = plan.page_num
     issues: list[OwnershipIssue] = []
-    items = plan.items
-    image_items = [item for item in items if item.kind == "original_image_clip"]
-    text_items = [item for item in items if item.kind in TEXT_RENDER_KINDS]
-    image_ids = {source_id for item in image_items for source_id in item.source_ids}
-    text_ids = {source_id for item in text_items for source_id in item.source_ids}
+
+    def add(code, message, source_ids=(), component_ids=(), bboxes=()):
+        issues.append(OwnershipIssue(code, "error", plan.page_num, message, list(source_ids), list(component_ids), list(bboxes)))
+
+    image_items = [i for i in plan.items if i.kind == "original_image_clip"]
+    text_items = [i for i in plan.items if i.kind in TEXT_RENDER_KINDS]
+    image_ids = {s for i in image_items for s in i.source_ids}
+    text_ids = {s for i in text_items for s in i.source_ids}
     owners_by_source = components_by_source_id(components)
 
-    for source_id in sorted(image_ids & text_ids):
-        if _split_render_items_match_components(
-            source_id,
-            image_items,
-            text_items,
-            owners_by_source.get(source_id, []),
-        ):
+    for sid in sorted(image_ids & text_ids):
+        if not _split_render_items_match_components(sid, image_items, text_items, owners_by_source.get(sid, [])):
+            add("source_rendered_as_image_and_text", f"source block {sid} is rendered by both image and text layers", source_ids=[sid])
+
+    visual_comps = [c for c in components if c.component_kind == COMPONENT_KIND_VISUAL]
+    translated_comps = [c for c in components if c.component_kind == COMPONENT_KIND_TRANSLATED_TEXT]
+    comp_by_id = {c.component_id: c for c in components}
+    visual_boxes_by_cid: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for img in image_items:
+        if img.component_id:
+            visual_boxes_by_cid[img.component_id].append(img.bbox)
+        img_comp = comp_by_id.get(img.component_id)
+        if img_comp is None or img_comp.component_kind != COMPONENT_KIND_VISUAL:
             continue
-        issues.append(
-            OwnershipIssue(
-                issue_code="source_rendered_as_image_and_text",
-                severity="error",
-                page_num=page_num,
-                message=f"source block {source_id} is rendered by both image and text layers",
-                source_ids=[source_id],
-            )
-        )
-
-    visual_components = [component for component in components if component.component_kind == COMPONENT_KIND_VISUAL]
-    translated_components = [component for component in components if component.component_kind == COMPONENT_KIND_TRANSLATED_TEXT]
-    component_by_id = {component.component_id: component for component in components}
-    visual_render_boxes_by_component_id: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
-    for image_item in image_items:
-        image_component_id = image_item.component_id
-        if image_component_id:
-            visual_render_boxes_by_component_id[image_component_id].append(image_item.bbox)
-
-    for image_item in image_items:
-        image_component_id = image_item.component_id
-        image_component = component_by_id.get(image_component_id)
-        if image_component is None or image_component.component_kind != COMPONENT_KIND_VISUAL:
-            continue
-        image_box = image_item.bbox
-        for translated_component in translated_components:
-            if not (set(translated_component.source_ids) & text_ids):
+        for tcomp in translated_comps:
+            if not (set(tcomp.source_ids) & text_ids) or _allowed_visual_text_split(img_comp, tcomp):
                 continue
-            if _allowed_visual_text_split(image_component, translated_component):
-                continue
-            overlap = bbox_overlap_area(image_box, translated_component.source_bbox)
-            source_overlap = bbox_overlap_area(image_component.source_bbox, translated_component.source_bbox)
-            captured_beyond_visual_source = max(0.0, overlap - source_overlap)
-            if captured_beyond_visual_source > bbox_area(translated_component.source_bbox) * 0.02:
-                issues.append(
-                    OwnershipIssue(
-                        issue_code="visual_clip_overcaptures_translated_component",
-                        severity="error",
-                        page_num=page_num,
-                        message=f"visual component {image_component_id} captures translated component {translated_component.component_id}",
-                        source_ids=translated_component.source_ids,
-                        component_ids=[image_component_id, translated_component.component_id],
-                        bboxes=[image_box, translated_component.source_bbox],
-                    )
-                )
+            captured = max(0.0, bbox_overlap_area(img.bbox, tcomp.source_bbox) - bbox_overlap_area(img_comp.source_bbox, tcomp.source_bbox))
+            if captured > bbox_area(tcomp.source_bbox) * 0.02:
+                add("visual_clip_overcaptures_translated_component",
+                    f"visual component {img.component_id} captures translated component {tcomp.component_id}",
+                    source_ids=tcomp.source_ids, component_ids=[img.component_id, tcomp.component_id], bboxes=[img.bbox, tcomp.source_bbox])
 
-    for text_item in text_items:
-        text_box = text_item.bbox
-        text_component_id = text_item.component_id
-        for visual_component in visual_components:
-            if visual_component.component_id == text_component_id:
+    for titem in text_items:
+        for vcomp in visual_comps:
+            if vcomp.component_id == titem.component_id:
                 continue
-            visual_boxes = visual_render_boxes_by_component_id.get(visual_component.component_id) or [
-                visual_component.clip_bbox or visual_component.source_bbox
-            ]
-            for visual_box in visual_boxes:
-                if bbox_significantly_overlaps_protected(text_box, visual_box):
-                    issues.append(
-                        OwnershipIssue(
-                            issue_code="text_over_visual_component",
-                            severity="error",
-                            page_num=page_num,
-                            message=f"text item overlaps unrelated visual component {visual_component.component_id}",
-                            source_ids=list(text_item.source_ids),
-                            component_ids=[text_component_id, visual_component.component_id],
-                            bboxes=[text_box, visual_box],
-                        )
-                    )
+            for vbox in visual_boxes_by_cid.get(vcomp.component_id) or [vcomp.clip_bbox or vcomp.source_bbox]:
+                if bbox_significantly_overlaps_protected(titem.bbox, vbox):
+                    add("text_over_visual_component", f"text item overlaps unrelated visual component {vcomp.component_id}",
+                        source_ids=titem.source_ids, component_ids=[titem.component_id, vcomp.component_id], bboxes=[titem.bbox, vbox])
                     break
-
     return OwnershipValidationResult(issues=issues)

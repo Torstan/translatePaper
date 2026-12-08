@@ -313,30 +313,19 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
         out_doc.close()
         src_doc.close()
 
-    def test_render_plan_item_direct_api_prefers_cached_source_page_png(self):
+    def test_render_plan_item_direct_api_clips_source_pdf_region(self):
         fitz = render_pdf.load_fitz()
-        with tempfile.TemporaryDirectory() as tmp:
-            source_image = Path(tmp) / "page-001.png"
-            image = Image.new("RGB", (100, 100), "white")
-            for x in range(10, 40):
-                for y in range(10, 40):
-                    image.putpixel((x, y), (0, 0, 0))
-            image.save(source_image)
-
-            src_doc = fitz.open()
+        with fitz.open() as src_doc, fitz.open() as out_doc:
             src_page = src_doc.new_page(width=100, height=100)
-            out_doc = fitz.open()
+            src_page.draw_rect(fitz.Rect(10, 10, 40, 40), color=None, fill=(0, 0, 0))
             out_page = out_doc.new_page(width=100, height=100)
             item = render_plan.RenderItem("original_image_clip", ["fig"], (10, 10, 40, 40))
 
-            render_pdf.render_plan_item(out_page, src_page, fitz, item, 72, source_image_path=source_image)
+            render_pdf.render_plan_item(out_page, src_page, fitz, item, 72)
 
             pix = out_page.get_pixmap(alpha=False)
             rendered = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             self.assertLess(sum(rendered.getpixel((20, 20))), 40)
-
-            out_doc.close()
-            src_doc.close()
 
 
 if __name__ == "__main__":

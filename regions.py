@@ -12,42 +12,19 @@ from geometry import (
     page_to_pixel_crop_box,
 )
 from classify import (
-    NORMAL_TRANSLATED_CLASSES,
-    contains_visual_caption,
-    english_function_word_count,
-    has_appendix_heading_title_to_right,
-    has_standalone_heading_number_to_left,
-    heuristic_heading_from_block,
-    is_standalone_heading_pair_member,
+    NORMAL_TRANSLATED_CLASSES, contains_visual_caption, english_function_word_count,
+    has_appendix_heading_title_to_right, has_standalone_heading_number_to_left,
+    heuristic_heading_from_block, is_body_enumeration_line, is_code_line_number_block,
+    is_code_listing_block, is_code_row_text, is_formula_like, is_formula_or_code_block,
+    is_fragmented_narrow_table_cell, is_heading_text, is_non_prose_identifier_text,
+    is_numeric_metric_cell, is_page_number, is_prose_row_text, is_reference_heading,
+    is_running_header_fragment, is_standalone_equation_label,
+    is_standalone_heading_pair_member, is_table_caption, latin_words, normalize_text,
+    reference_block_ids, should_preserve_as_image, source_requires_chinese_translation,
     standalone_heading_number_text,
-    is_body_enumeration_line,
-    is_code_line_number_block,
-    is_code_listing_block,
-    is_code_row_text,
-    is_formula_like,
-    is_formula_or_code_block,
-    is_fragmented_narrow_table_cell,
-    is_heading_text,
-    is_numeric_metric_cell,
-    is_page_number,
-    is_prose_row_text,
-    is_running_header_fragment,
-    is_standalone_equation_label,
-    is_table_caption,
-    is_non_prose_identifier_text,
-    is_reference_heading,
-    is_visual_caption,
-    latin_words,
-    normalize_text,
-    reference_block_ids,
-    should_preserve_as_image,
-    source_requires_chinese_translation,
 )
 
 
-FORMULA_COLUMN_FRACTION = 0.52
-FORMULA_PAD_TOP_PX = 8
-FORMULA_PAD_BOTTOM_PX = 4
 FULL_PAGE_IMAGE_AREA_FRACTION = 0.70
 EDGE_ICON_MAX_SIZE_PT = 40.0
 IMAGE_ROW_GROUP_MIN_COUNT = 3
@@ -66,87 +43,16 @@ VISUAL_CLIP_PIXEL_FINAL_PAD_PT = 3.0
 CODE_COMMENT_MARKER_MAX_GAP_PT = 72.0
 CODE_COMMENT_MARKER_COLUMN_TOLERANCE_PT = 10.0
 CODE_COMMENT_MARKER_CONTEXT_Y_PT = 180.0
-
-
-def build_ocr_preserve_groups(ocr_lines, page_width_px: int, page_height_px: int):
-    groups = []
-    preserved = set()
-
-    for line in ocr_lines:
-        if not is_visual_caption(line["text"]):
-            continue
-        if line["width_px"] >= page_width_px * 0.45:
-            x0, x1 = 0, page_width_px
-        elif line["center_x_px"] < page_width_px / 2:
-            x0, x1 = 0, page_width_px * 0.52
-        else:
-            x0, x1 = page_width_px * 0.48, page_width_px
-        y0 = max(0, line["y0_px"] - page_height_px * 0.16)
-        y1 = line["y1_px"] + 24
-        group = [
-            candidate
-            for candidate in ocr_lines
-            if y0 <= candidate["y0_px"] <= y1
-            and x0 <= candidate["center_x_px"] <= x1
-        ]
-        if group:
-            groups.append(group)
-            preserved.update(item["idx"] for item in group)
-
-    for line in ocr_lines:
-        if not is_formula_like(line["text"]):
-            continue
-        if line["center_x_px"] < page_width_px / 2:
-            x0, x1 = 0, page_width_px * FORMULA_COLUMN_FRACTION
-        else:
-            x0, x1 = page_width_px * (1 - FORMULA_COLUMN_FRACTION), page_width_px
-        y0 = max(0, line["y0_px"] - FORMULA_PAD_TOP_PX)
-        y1 = min(page_height_px, line["y1_px"] + FORMULA_PAD_BOTTOM_PX)
-        group = [
-            candidate
-            for candidate in ocr_lines
-            if is_formula_like(candidate["text"])
-            if y0 <= candidate["y0_px"] <= y1
-            and min(candidate["x1_px"], x1) > max(candidate["x0_px"], x0)
-        ]
-        if group:
-            group.append(
-                {
-                    "idx": -1,
-                    "text": "",
-                    "x0_px": x0,
-                    "x1_px": x1,
-                    "y0_px": y0,
-                    "y1_px": y1,
-                    "width_px": x1 - x0,
-                    "center_x_px": (x0 + x1) / 2,
-                }
-            )
-            groups.append(group)
-            preserved.update(item["idx"] for item in group)
-
-    return groups, preserved
-
-
-def make_px_box(lines):
-    return {
-        "x0_px": min(line["x0_px"] for line in lines),
-        "y0_px": min(line["y0_px"] for line in lines),
-        "x1_px": max(line["x1_px"] for line in lines),
-        "y1_px": max(line["y1_px"] for line in lines),
-    }
+_SKIP_PROSE_CLASSES = {"page_number", "header_footer", "journal_footer", "reference"}
 
 
 def image_info_preserve_bbox(info, page_area: float):
-    bbox = tuple(info["bbox"])
-    x0, y0, x1, y1 = bbox
-    if x1 <= x0 or y1 <= y0:
-        return None
-    if ((x1 - x0) * (y1 - y0)) / page_area >= FULL_PAGE_IMAGE_AREA_FRACTION:
+    x0, y0, x1, y1 = tuple(info["bbox"])
+    if x1 <= x0 or y1 <= y0 or ((x1 - x0) * (y1 - y0)) / page_area >= FULL_PAGE_IMAGE_AREA_FRACTION:
         return None
     if x0 <= 2 and (x1 - x0) <= EDGE_ICON_MAX_SIZE_PT and (y1 - y0) <= EDGE_ICON_MAX_SIZE_PT:
         return None
-    return bbox
+    return (x0, y0, x1, y1)
 
 
 def valid_image_insert_bbox(bbox) -> bool:
@@ -157,70 +63,50 @@ def valid_image_insert_bbox(bbox) -> bool:
     return all(math.isfinite(value) for value in (x0, y0, x1, y1)) and x1 > x0 and y1 > y0
 
 
-def grouped_image_row_clips(image_entries, page_size) -> list[dict]:
-    rows = []
-    for entry in sorted(image_entries, key=lambda item: (bbox_center(item["bbox"])[1], item["bbox"][0])):
-        center_y = bbox_center(entry["bbox"])[1]
-        target = None
-        for row in rows:
-            if abs(center_y - row["center_y"]) <= IMAGE_ROW_GROUP_CENTER_TOLERANCE_PT:
-                target = row
-                break
+def _cluster_horizontal_rows(items, bbox_fn, tolerance: float) -> list[list]:
+    rows: list[list] = []
+    for item in sorted(items, key=lambda entry: (bbox_center(bbox_fn(entry))[1], bbox_fn(entry)[0])):
+        center_y = bbox_center(bbox_fn(item))[1]
+        target = next((row for row in rows if abs(center_y - median(bbox_center(bbox_fn(x))[1] for x in row)) <= tolerance), None)
         if target is None:
-            target = {"entries": [], "center_y": center_y}
-            rows.append(target)
-        target["entries"].append(entry)
-        target["center_y"] = median(bbox_center(item["bbox"])[1] for item in target["entries"])
+            rows.append([item])
+        else:
+            target.append(item)
+    return [sorted(row, key=lambda entry: bbox_fn(entry)[0]) for row in rows]
 
+
+def grouped_image_row_clips(image_entries, page_size) -> list[dict]:
     clips = []
-    for row in rows:
-        entries = sorted(row["entries"], key=lambda item: item["bbox"][0])
+    for entries in _cluster_horizontal_rows(image_entries, lambda item: item["bbox"], IMAGE_ROW_GROUP_CENTER_TOLERANCE_PT):
         if len(entries) < IMAGE_ROW_GROUP_MIN_COUNT:
             continue
         row_bbox = bbox_union([entry["bbox"] for entry in entries])
         if row_bbox[2] - row_bbox[0] < IMAGE_ROW_GROUP_MIN_SPAN_PT:
             continue
-        clips.append(
-            {
-                "bbox": clamp_bbox(
-                    (
-                        row_bbox[0] - IMAGE_ROW_CLIP_PAD_X_PT,
-                        row_bbox[1] - IMAGE_ROW_CLIP_PAD_TOP_PT,
-                        row_bbox[2] + IMAGE_ROW_CLIP_PAD_X_PT,
-                        row_bbox[3] + IMAGE_ROW_CLIP_PAD_BOTTOM_PT,
-                    ),
-                    page_size,
-                ),
-                "indices": {entry["index"] for entry in entries},
-            }
-        )
+        clips.append({
+            "bbox": clamp_bbox((
+                row_bbox[0] - IMAGE_ROW_CLIP_PAD_X_PT, row_bbox[1] - IMAGE_ROW_CLIP_PAD_TOP_PT,
+                row_bbox[2] + IMAGE_ROW_CLIP_PAD_X_PT, row_bbox[3] + IMAGE_ROW_CLIP_PAD_BOTTOM_PT,
+            ), page_size),
+            "indices": {entry["index"] for entry in entries},
+        })
     return clips
 
 
 def merge_bbox_line_fragments(lines, *, tolerance=2.2, keep_empty=False) -> list[dict]:
     """Merge left-to-right fragments whose vertical centers describe one row."""
-    rows = []
-    for line in sorted(lines, key=lambda line: (bbox_center(line["bbox"])[1], line["bbox"][0])):
-        text = line["text"] if keep_empty else normalize_text(line.get("text", ""))
-        if not text and not keep_empty:
-            continue
-        center_y = bbox_center(line["bbox"])[1]
-        if not rows or center_y - median(bbox_center(box)[1] for box, _ in rows[-1]) > tolerance:
-            rows.append([])
-        rows[-1].append((line["bbox"], text))
-
-    merged = []
-    for row in rows:
-        parts = sorted(row, key=lambda part: part[0][0])
-        merged.append({
-            "text": normalize_text(" ".join(text for _, text in parts)),
-            "bbox": bbox_union(box for box, _ in parts),
-        })
-    return merged
+    filtered = [
+        (line["bbox"], line["text"] if keep_empty else normalize_text(line.get("text", "")))
+        for line in lines
+        if keep_empty or normalize_text(line.get("text", ""))
+    ]
+    return [
+        {"text": normalize_text(" ".join(text for _, text in row)), "bbox": bbox_union(box for box, _ in row)}
+        for row in _cluster_horizontal_rows(filtered, lambda part: part[0], tolerance)
+    ]
 
 
 def load_optional_source_grayscale(path: str | Path | None, page_size) -> Image.Image | None:
-    """Return an owned grayscale image when this optional source can be decoded."""
     if path is None or not Path(path).exists() or min(page_size) <= 0:
         return None
     try:
@@ -231,7 +117,6 @@ def load_optional_source_grayscale(path: str | Path | None, page_size) -> Image.
 
 
 def dark_pixel_bbox(image: Image.Image, bbox, page_size, *, darkness_threshold: int = 245):
-    """Find the page-coordinate bounds of dark pixels in a borrowed grayscale image."""
     crop_box = page_to_pixel_crop_box(image.size, bbox, page_size)
     if crop_box[2] <= crop_box[0] or crop_box[3] <= crop_box[1]:
         return None
@@ -239,22 +124,14 @@ def dark_pixel_bbox(image: Image.Image, bbox, page_size, *, darkness_threshold: 
         bounds = mask.getbbox()
     if bounds is None:
         return None
-    scale_x, scale_y = image.width / page_size[0], image.height / page_size[1]
-    return (
-        (crop_box[0] + bounds[0]) / scale_x, (crop_box[1] + bounds[1]) / scale_y,
-        (crop_box[0] + bounds[2]) / scale_x, (crop_box[1] + bounds[3]) / scale_y,
-    )
+    sx, sy = image.width / page_size[0], image.height / page_size[1]
+    return ((crop_box[0] + bounds[0]) / sx, (crop_box[1] + bounds[1]) / sy,
+            (crop_box[0] + bounds[2]) / sx, (crop_box[1] + bounds[3]) / sy)
 
 
 def visual_clip_bbox(
-    region_bbox,
-    page_size,
-    pad_x: float,
-    pad_y: float,
-    *,
-    page_num: int = 1,
-    source_image_path: Path | None = None,
-    use_pixel_bounds: bool = False,
+    region_bbox, page_size, pad_x: float, pad_y: float, *, page_num: int = 1,
+    source_image_path: Path | None = None, use_pixel_bounds: bool = False,
     pixel_search_pad_x: float = VISUAL_CLIP_PIXEL_SEARCH_PAD_X_PT,
     pixel_search_pad_y: float = VISUAL_CLIP_PIXEL_SEARCH_PAD_Y_PT,
     pixel_final_pad: float = VISUAL_CLIP_PIXEL_FINAL_PAD_PT,
@@ -262,12 +139,7 @@ def visual_clip_bbox(
     base_bbox = clamped_expanded_bbox(region_bbox, page_size, pad_x=pad_x, pad_y=pad_y)
     if not use_pixel_bounds:
         return base_bbox
-    search_box = clamped_expanded_bbox(
-        base_bbox,
-        page_size,
-        pad_x=pixel_search_pad_x,
-        pad_y=pixel_search_pad_y,
-    )
+    search_box = clamped_expanded_bbox(base_bbox, page_size, pad_x=pixel_search_pad_x, pad_y=pixel_search_pad_y)
     if page_num > 1 and search_box[1] < 62.0 < search_box[3]:
         search_box = (search_box[0], 62.0, search_box[2], search_box[3])
     image = load_optional_source_grayscale(source_image_path, page_size)
@@ -277,210 +149,130 @@ def visual_clip_bbox(
         bounds = dark_pixel_bbox(image, search_box, page_size)
     if bounds is None:
         return base_bbox
-    return clamped_expanded_bbox(
-        clamp_bbox(bounds, page_size),
-        page_size,
-        pad_x=pixel_final_pad,
-        pad_y=pixel_final_pad,
-    )
+    return clamped_expanded_bbox(clamp_bbox(bounds, page_size), page_size, pad_x=pixel_final_pad, pad_y=pixel_final_pad)
+
+
+def _iter_cap_blocks(blocks, classes, visual_ids, *, allowed_classes=NORMAL_TRANSLATED_CLASSES, excluded_classes=()):
+    for block in blocks:
+        bid = block["id"]
+        if bid in visual_ids:
+            continue
+        cls = classes.get(bid, "unknown")
+        if allowed_classes is not None and cls not in allowed_classes:
+            continue
+        if cls in excluded_classes:
+            continue
+        text = normalize_text(block.get("text", ""))
+        if text:
+            yield block, cls, text, block_bbox(block)
+
+
+def _apply_min_box(candidate, fallback, page_size):
+    clamped = clamp_bbox(candidate, page_size)
+    return clamped if clamped[2] - clamped[0] >= 20.0 and clamped[3] - clamped[1] >= 8.0 else fallback
 
 
 def cap_visual_bbox_before_following_text(region_bbox, visual_bbox, blocks, classes, visual_ids):
     capped = visual_bbox
-    for block in blocks:
-        if block["id"] in visual_ids:
-            continue
-        classification = classes.get(block["id"], "unknown")
-        if classification not in NORMAL_TRANSLATED_CLASSES:
-            continue
-        text = normalize_text(block.get("text", ""))
-        if not text:
-            continue
-        if not source_requires_chinese_translation(text):
-            continue
-        block_box = block_bbox(block)
-        if block_box[1] <= region_bbox[1] + 1.0:
-            continue
-        if block_box[1] >= capped[3]:
-            continue
-        if horizontal_overlap(capped, block_box) < min(capped[2] - capped[0], block_box[2] - block_box[0]) * 0.15:
-            continue
-        capped = (capped[0], capped[1], capped[2], max(capped[1], block_box[1] - 2.0))
+    for _, _, text, box in _iter_cap_blocks(blocks, classes, visual_ids):
+        if source_requires_chinese_translation(text) and region_bbox[1] + 1.0 < box[1] < capped[3]:
+            if horizontal_overlap(capped, box) >= min(capped[2] - capped[0], box[2] - box[0]) * 0.15:
+                capped = (capped[0], capped[1], capped[2], max(capped[1], box[1] - 2.0))
     return capped
 
 
 def cap_visual_bbox_after_preceding_text(region_bbox, visual_bbox, blocks, classes, visual_ids):
     capped = visual_bbox
-    for block in blocks:
-        if block["id"] in visual_ids:
-            continue
-        classification = classes.get(block["id"], "unknown")
-        if classification not in NORMAL_TRANSLATED_CLASSES:
-            continue
-        text = normalize_text(block.get("text", ""))
-        if not text:
-            continue
-        block_box = block_bbox(block)
-        if block_box[3] > region_bbox[1] + 1.0:
-            continue
-        if block_box[3] <= capped[1]:
-            continue
-        if horizontal_overlap(capped, block_box) < min(capped[2] - capped[0], block_box[2] - block_box[0]) * 0.15:
-            continue
-        capped = (capped[0], min(capped[3], block_box[3]), capped[2], capped[3])
+    for _, _, _, box in _iter_cap_blocks(blocks, classes, visual_ids):
+        if capped[1] < box[3] <= region_bbox[1] + 1.0:
+            if horizontal_overlap(capped, box) >= min(capped[2] - capped[0], box[2] - box[0]) * 0.15:
+                capped = (capped[0], min(capped[3], box[3]), capped[2], capped[3])
     return capped
 
 
 def cap_visual_bbox_against_adjacent_translated_text(region_bbox, visual_bbox, blocks, classes, visual_ids, page_size):
     capped = visual_bbox
-    region_center_x = bbox_center(region_bbox)[0]
-    for block in blocks:
-        if block["id"] in visual_ids:
+    region_cx = bbox_center(region_bbox)[0]
+    for _, cls, text, box in _iter_cap_blocks(blocks, classes, visual_ids):
+        if cls == "body" and is_non_prose_identifier_text(text):
             continue
-        classification = classes.get(block["id"])
-        if classification not in NORMAL_TRANSLATED_CLASSES:
-            continue
-        text = normalize_text(block.get("text", ""))
-        if not text:
-            continue
-        if classification == "body" and is_non_prose_identifier_text(text):
-            continue
-        block_box = block_bbox(block)
-        if vertical_overlap(capped, block_box) <= 6.0:
-            continue
-        if horizontal_overlap(capped, block_box) <= 0.0:
+        if vertical_overlap(capped, box) <= 6.0 or horizontal_overlap(capped, box) <= 0.0:
             continue
         x0, y0, x1, y1 = capped
-        block_center_x = bbox_center(block_box)[0]
-        if block_center_x >= region_center_x:
-            x1 = min(x1, block_box[0] - TEXT_PROTECTED_GAP_PT)
+        if bbox_center(box)[0] >= region_cx:
+            x1 = min(x1, box[0] - TEXT_PROTECTED_GAP_PT)
         else:
-            x0 = max(x0, block_box[2] + TEXT_PROTECTED_GAP_PT)
-        next_box = clamp_bbox((x0, y0, x1, y1), page_size)
-        if next_box[2] - next_box[0] >= 20.0 and next_box[3] - next_box[1] >= 8.0:
-            capped = next_box
+            x0 = max(x0, box[2] + TEXT_PROTECTED_GAP_PT)
+        capped = _apply_min_box((x0, y0, x1, y1), capped, page_size)
+    return capped
+
+
+def cap_visual_bbox_around_large_prose(region_bbox, blocks, classes, visual_ids, page_size):
+    capped = region_bbox
+    for block, _, text, box in _iter_cap_blocks(blocks, classes, visual_ids, allowed_classes=None, excluded_classes=_SKIP_PROSE_CLASSES):
+        if not is_large_prose_block(block, text):
+            continue
+        if bbox_overlap_area(capped, box) <= min(bbox_area(capped), bbox_area(box)) * 0.05:
+            continue
+        rc, bc = bbox_center(capped), bbox_center(box)
+        x0, y0, x1, y1 = capped
+        if bc[0] >= rc[0] and box[0] > x0 + 12.0:
+            x1 = min(x1, box[0] - TEXT_PROTECTED_GAP_PT)
+        elif bc[0] < rc[0] and box[2] < x1 - 12.0:
+            x0 = max(x0, box[2] + TEXT_PROTECTED_GAP_PT)
+        elif bc[1] >= rc[1] and box[1] > y0 + 12.0:
+            y1 = min(y1, box[1] - TEXT_PROTECTED_GAP_PT)
+        elif bc[1] < rc[1] and box[3] < y1 - 12.0:
+            y0 = max(y0, box[3] + TEXT_PROTECTED_GAP_PT)
+        capped = _apply_min_box((x0, y0, x1, y1), capped, page_size)
     return capped
 
 
 def formula_region_bbox_from_lines(region, bbox_lines, page_size) -> tuple[float, float, float, float] | None:
     if not bbox_lines:
         return None
-    region_box = region["bbox"]
-    search = expanded_bbox(region_box, pad_x=24.0, pad_y=4.0)
-    candidates = []
-    for line in bbox_lines:
-        center = bbox_center(line["bbox"])
-        if not (search[1] <= center[1] <= search[3]):
-            continue
-        if not (search[0] <= center[0] <= search[2]):
-            continue
-        candidates.append(line)
-    if not candidates:
-        return None
+    search = expanded_bbox(region["bbox"], pad_x=24.0, pad_y=4.0)
+    candidates = [line for line in bbox_lines if bbox_contains_point(search, bbox_center(line["bbox"]))]
     formula_rows = [
-        row
-        for row in merge_bbox_line_fragments(candidates)
+        row for row in merge_bbox_line_fragments(candidates)
         if is_formula_or_code_block(row["text"]) and not is_body_enumeration_line(row["text"])
     ]
-    if not formula_rows:
-        return None
-    return clamp_bbox(bbox_union([row["bbox"] for row in formula_rows]), page_size)
+    return clamp_bbox(bbox_union([row["bbox"] for row in formula_rows]), page_size) if formula_rows else None
 
 
 def block_is_visually_covered_by_region(block, region_bbox) -> bool:
-    block_box = block_bbox(block)
-    if bbox_contains_point(region_bbox, bbox_center(block_box)):
-        return True
-    block_area = bbox_area(block_box)
-    return block_area > 0 and bbox_overlap_area(block_box, region_bbox) >= block_area * 0.35
+    box = block_bbox(block)
+    area = bbox_area(box)
+    return bbox_contains_point(region_bbox, bbox_center(box)) or (area > 0 and bbox_overlap_area(box, region_bbox) >= area * 0.35)
 
 
 def is_large_prose_block(block, text: str) -> bool:
     if not source_requires_chinese_translation(text) or not is_prose_row_text(text):
         return False
-    block_box = block_bbox(block)
-    return (
-        bbox_area(block_box) >= LARGE_PROSE_VISUAL_AVOID_AREA_PT
-        or block_box[3] - block_box[1] >= LARGE_PROSE_VISUAL_AVOID_HEIGHT_PT
-        or len(normalize_text(text)) >= 220
-    )
+    box = block_bbox(block)
+    return bbox_area(box) >= LARGE_PROSE_VISUAL_AVOID_AREA_PT or box[3] - box[1] >= LARGE_PROSE_VISUAL_AVOID_HEIGHT_PT or len(normalize_text(text)) >= 220
 
 
 def nontranslated_blocks_covered_by_visual_region(blocks, classes, region_bbox, visual_ids) -> set[str]:
-    covered = set()
-    for block in blocks:
-        block_id = block["id"]
-        if block_id in visual_ids:
-            continue
-        text = normalize_text(block.get("text", ""))
-        if not text:
-            continue
-        if classes.get(block_id) in {"page_number", "header_footer", "journal_footer", "reference"}:
-            continue
-        if classes.get(block_id) in {"title", "heading", "subheading", "body"} and source_requires_chinese_translation(text):
-            continue
-        if is_large_prose_block(block, text):
-            continue
-        if block_is_visually_covered_by_region(block, region_bbox):
-            covered.add(block_id)
-    return covered
+    return {
+        block["id"]
+        for block, cls, text, _ in _iter_cap_blocks(blocks, classes, visual_ids, allowed_classes=None, excluded_classes=_SKIP_PROSE_CLASSES)
+        if not (cls in NORMAL_TRANSLATED_CLASSES and source_requires_chinese_translation(text))
+        and not is_large_prose_block(block, text)
+        and block_is_visually_covered_by_region(block, region_bbox)
+    }
 
 
 def translated_blocks_structurally_covered_by_visual_region(blocks, classes, region_bbox, visual_ids) -> set[str]:
-    visual_boxes = [
-        block_bbox(block)
-        for block in blocks
-        if block["id"] in visual_ids and block_is_visually_covered_by_region(block, region_bbox)
-    ]
+    visual_boxes = [block_bbox(b) for b in blocks if b["id"] in visual_ids and block_is_visually_covered_by_region(b, region_bbox)]
     if not visual_boxes:
         return set()
     visual_bottom = max(box[3] for box in visual_boxes)
-
-    covered = set()
-    for block in blocks:
-        block_id = block["id"]
-        if block_id in visual_ids:
-            continue
-        if classes.get(block_id) not in NORMAL_TRANSLATED_CLASSES:
-            continue
-        text = normalize_text(block.get("text", ""))
-        if not text or not source_requires_chinese_translation(text):
-            continue
-        block_box = block_bbox(block)
-        if block_box[1] >= visual_bottom - 0.5:
-            continue
-        if block_is_visually_covered_by_region(block, region_bbox):
-            covered.add(block_id)
-    return covered
-
-
-def cap_visual_bbox_around_large_prose(region_bbox, blocks, classes, visual_ids, page_size):
-    capped = region_bbox
-    for block in blocks:
-        block_id = block["id"]
-        if block_id in visual_ids or classes.get(block_id) in {"page_number", "header_footer", "journal_footer", "reference"}:
-            continue
-        text = normalize_text(block.get("text", ""))
-        if not is_large_prose_block(block, text):
-            continue
-        block_box = block_bbox(block)
-        if bbox_overlap_area(capped, block_box) <= min(bbox_area(capped), bbox_area(block_box)) * 0.05:
-            continue
-        region_center = bbox_center(capped)
-        block_center = bbox_center(block_box)
-        x0, y0, x1, y1 = capped
-        if block_center[0] >= region_center[0] and block_box[0] > x0 + 12.0:
-            x1 = min(x1, block_box[0] - TEXT_PROTECTED_GAP_PT)
-        elif block_center[0] < region_center[0] and block_box[2] < x1 - 12.0:
-            x0 = max(x0, block_box[2] + TEXT_PROTECTED_GAP_PT)
-        elif block_center[1] >= region_center[1] and block_box[1] > y0 + 12.0:
-            y1 = min(y1, block_box[1] - TEXT_PROTECTED_GAP_PT)
-        elif block_center[1] < region_center[1] and block_box[3] < y1 - 12.0:
-            y0 = max(y0, block_box[3] + TEXT_PROTECTED_GAP_PT)
-        next_box = clamp_bbox((x0, y0, x1, y1), page_size)
-        if next_box[2] - next_box[0] >= 20.0 and next_box[3] - next_box[1] >= 8.0:
-            capped = next_box
-    return capped
+    return {
+        block["id"]
+        for block, _, text, box in _iter_cap_blocks(blocks, classes, visual_ids)
+        if source_requires_chinese_translation(text) and box[1] < visual_bottom - 0.5 and block_is_visually_covered_by_region(block, region_bbox)
+    }
 
 
 def is_code_comment_delimiter_text(text: str) -> bool:
@@ -494,85 +286,60 @@ def is_code_comment_marker_text(text: str) -> bool:
 
 
 def code_comment_has_delimiter_context(candidate, blocks, search=None) -> bool:
-    candidate_box = block_bbox(candidate)
-    candidate_center_y = bbox_center(candidate_box)[1]
+    cbox = block_bbox(candidate)
+    cy = bbox_center(cbox)[1]
     for marker in blocks:
         if not is_code_comment_delimiter_text(marker.get("text", "")):
             continue
-        marker_box = block_bbox(marker)
-        if abs(marker_box[0] - candidate_box[0]) > CODE_COMMENT_MARKER_COLUMN_TOLERANCE_PT:
+        mbox = block_bbox(marker)
+        if abs(mbox[0] - cbox[0]) <= CODE_COMMENT_MARKER_COLUMN_TOLERANCE_PT and abs(bbox_center(mbox)[1] - cy) <= CODE_COMMENT_MARKER_CONTEXT_Y_PT:
+            if search is None or bbox_contains_point(search, bbox_center(mbox)):
+                return True
+    return False
+
+
+def has_code_comment_marker_to_left(candidate, blocks, search=None) -> bool:
+    cbox = block_bbox(candidate)
+    for marker in blocks:
+        if marker["id"] == candidate["id"] or not is_code_comment_marker_text(marker.get("text", "")):
             continue
-        if search is not None and not bbox_contains_point(search, bbox_center(marker_box)):
-            continue
-        if abs(bbox_center(marker_box)[1] - candidate_center_y) <= CODE_COMMENT_MARKER_CONTEXT_Y_PT:
+        mbox = block_bbox(marker)
+        min_h = max(1.0, min(mbox[3] - mbox[1], cbox[3] - cbox[1]))
+        if (
+            mbox[2] <= cbox[0] + 1.0
+            and cbox[0] - mbox[2] <= CODE_COMMENT_MARKER_MAX_GAP_PT
+            and vertical_overlap(mbox, cbox) >= min_h * 0.45
+            and (search is None or bbox_contains_point(search, bbox_center(mbox)))
+            and code_comment_has_delimiter_context(marker, blocks)
+        ):
             return True
     return False
 
 
-def is_inline_code_comment_prose_text(text: str) -> bool:
+def _is_inline_code_comment_prose_text(text: str) -> bool:
     normalized = normalize_text(text)
-    if not re.match(r"^\*\s+\S", normalized):
-        return False
-    if re.match(r"^\*\s*(?:/|\\[A-Za-z@])", normalized):
-        return False
-    return len(latin_words(normalized)) >= 3
+    return bool(re.match(r"^\*\s+\S", normalized) and not re.match(r"^\*\s*(?:/|\\[A-Za-z@])", normalized) and len(latin_words(normalized)) >= 3)
 
 
-def has_code_comment_marker_to_left(candidate, blocks, search=None) -> bool:
-    candidate_box = block_bbox(candidate)
-    for marker in blocks:
-        if marker["id"] == candidate["id"]:
-            continue
-        if not is_code_comment_marker_text(marker.get("text", "")):
-            continue
-        marker_box = block_bbox(marker)
-        if marker_box[2] > candidate_box[0] + 1.0:
-            continue
-        min_height = max(1.0, min(marker_box[3] - marker_box[1], candidate_box[3] - candidate_box[1]))
-        if vertical_overlap(marker_box, candidate_box) < min_height * 0.45:
-            continue
-        if candidate_box[0] - marker_box[2] > CODE_COMMENT_MARKER_MAX_GAP_PT:
-            continue
-        if search is not None and not bbox_contains_point(search, bbox_center(marker_box)):
-            continue
-        if not code_comment_has_delimiter_context(marker, blocks):
-            continue
-        return True
-    return False
-
-
-def is_code_comment_prose_block(candidate, blocks, search=None) -> bool:
+def _is_code_comment_prose_block(candidate, blocks, search=None) -> bool:
     text = normalize_text(candidate.get("text", ""))
-    wordy_comment_text = len(latin_words(text)) >= 3 or is_prose_row_text(text)
     return (
-        (wordy_comment_text and has_code_comment_marker_to_left(candidate, blocks, search))
-        or (
-            is_inline_code_comment_prose_text(text)
-            and code_comment_has_delimiter_context(candidate, blocks, search)
-        )
+        ((len(latin_words(text)) >= 3 or is_prose_row_text(text)) and has_code_comment_marker_to_left(candidate, blocks, search))
+        or (_is_inline_code_comment_prose_text(text) and code_comment_has_delimiter_context(candidate, blocks, search))
     )
 
 
 def source_is_short_continuation_fragment(block) -> bool:
     text = normalize_text(block.get("text", ""))
-    if not text or "\n" in text or len(text) > 30:
-        return False
-    words = latin_words(text)
-    return 0 < len(words) <= 2 and not source_requires_chinese_translation(text)
+    return bool(text and "\n" not in text and len(text) <= 30 and 0 < len(latin_words(text)) <= 2 and not source_requires_chinese_translation(text))
 
 
-def is_formula_atom_fragment(text: str) -> bool:
+def _is_formula_atom_fragment(text: str) -> bool:
     compact = re.sub(r"\s+", "", normalize_text(text))
-    if not compact or len(compact) > 8:
-        return False
-    return bool(
-        re.fullmatch(r"[A-Za-zα-ωΑ-Ω][A-Za-z0-9α-ωΑ-Ω]*", compact)
-        or re.fullmatch(r"d[A-Za-zα-ωΑ-Ω]", compact)
-        or compact in {"∫", "∂", "√", "∑", "∏", "∞"}
-    )
+    return bool(compact and len(compact) <= 8 and (re.fullmatch(r"(?:[A-Za-zα-ωΑ-Ω][A-Za-z0-9α-ωΑ-Ω]*|d[A-Za-zα-ωΑ-Ω])", compact) or compact in {"∫", "∂", "√", "∑", "∏", "∞"}))
 
 
-def is_first_page_translatable_title_area_block(block) -> bool:
+def _is_first_page_translatable_title_area_block(block) -> bool:
     if block.get("page") != 1:
         return False
     text = normalize_text(block.get("text", ""))
@@ -580,222 +347,60 @@ def is_first_page_translatable_title_area_block(block) -> bool:
         return False
     if is_heading_text(text) or source_requires_chinese_translation(text):
         return True
-    words = latin_words(text)
     return (
         90.0 <= block["yMin"] <= 340.0
-        and len(words) >= 4
+        and len(latin_words(text)) >= 4
         and block["xMax"] - block["xMin"] >= 220.0
         and not re.fullmatch(r"[A-Z][A-Z0-9 /&-]{3,80}", text)
     )
+
+
+def _table_row_metrics(seed_box, candidate_box, text: str):
+    w, h = candidate_box[2] - candidate_box[0], candidate_box[3] - candidate_box[1]
+    wide_row = w >= max(240.0, max(1.0, seed_box[2] - seed_box[0]) * 0.65)
+    sentences = len(re.findall(r"[.!?][\"')\]）】”’]*", text))
+    return w, h, wide_row, sentences
+
+
+def is_table_region_terminator(seed_box, candidate_box, text: str) -> bool:
+    normalized = normalize_text(text)
+    if not normalized or candidate_box[1] <= seed_box[3] + 12.0 or candidate_box[0] > seed_box[0] + 16.0:
+        return False
+    if standalone_heading_number_text(normalized) or heuristic_heading_from_block({"text": normalized}):
+        return True
+    _, h, wide_row, sentences = _table_row_metrics(seed_box, candidate_box, normalized)
+    return wide_row and is_prose_row_text(normalized) and (h >= 30.0 or sentences >= 1 or len(normalized) >= 80)
 
 
 def is_table_body_candidate(seed_box, candidate_box, text: str) -> bool:
     normalized = normalize_text(text)
     if not normalized:
         return False
-    width = candidate_box[2] - candidate_box[0]
-    height = candidate_box[3] - candidate_box[1]
-    seed_width = max(1.0, seed_box[2] - seed_box[0])
-    wide_row = width >= max(240.0, seed_width * 0.65)
-    far_below_caption = candidate_box[1] > seed_box[3] + 220.0
-    indented_from_caption = candidate_box[0] > seed_box[0] + 40.0
-    sentence_count = len(re.findall(r"[.!?][\"')\]）】”’]*", normalized))
-
-    if wide_row and is_heading_text(normalized):
-        return False
-    if wide_row and indented_from_caption:
-        return len(normalized) <= 800
-    if wide_row and far_below_caption and is_prose_row_text(normalized):
-        return False
-    if wide_row and (sentence_count >= 2 or height >= 30.0 or (is_prose_row_text(normalized) and len(normalized) > 110)):
-        return False
-    if is_formula_or_code_block(normalized) or is_code_row_text(normalized) or is_code_line_number_block(normalized):
-        return True
-    if should_preserve_as_image({"text": normalized}):
-        return True
-    if indented_from_caption and width <= 260.0 and height <= 180.0 and len(normalized) <= 520:
-        right_column_cell = candidate_box[0] > seed_box[0] + 160.0
-        if is_prose_row_text(normalized) and not right_column_cell:
+    w, h, wide_row, sentences = _table_row_metrics(seed_box, candidate_box, normalized)
+    indented = candidate_box[0] > seed_box[0] + 40.0
+    if wide_row:
+        if is_heading_text(normalized):
             return False
-        return True
-    if not wide_row:
-        if is_prose_row_text(normalized):
+        if indented:
+            return len(normalized) <= 800
+        if (candidate_box[1] > seed_box[3] + 220.0 and is_prose_row_text(normalized)) or sentences >= 2 or h >= 30.0 or (is_prose_row_text(normalized) and len(normalized) > 110):
             return False
-        return len(normalized) <= 220 and height <= 80.0
-    return len(normalized) <= 220 and height <= 120.0
-
-
-def is_table_caption_continuation(seed_box, candidate_box, text: str) -> bool:
-    normalized = normalize_text(text)
-    if not normalized or len(normalized) > 180:
-        return False
-    if is_table_region_terminator(seed_box, candidate_box, normalized):
-        return False
-    vertical_gap = candidate_box[1] - seed_box[3]
-    if vertical_gap < -2.0 or vertical_gap > 18.0:
-        return False
-    overlap = horizontal_overlap(seed_box, candidate_box)
-    min_width = min(seed_box[2] - seed_box[0], candidate_box[2] - candidate_box[0])
-    if overlap < max(20.0, min_width * 0.45):
-        return False
-    if re.match(r"(?i)^(the|this|we|our|in|for|from)\b", normalized):
-        return False
-    return True
-
-
-def is_table_region_terminator(seed_box, candidate_box, text: str) -> bool:
-    normalized = normalize_text(text)
-    if not normalized:
-        return False
-    if candidate_box[1] <= seed_box[3] + 12.0:
-        return False
-    left_aligned = candidate_box[0] <= seed_box[0] + 16.0
-    if not left_aligned:
-        return False
-    if standalone_heading_number_text(normalized) or heuristic_heading_from_block({"text": normalized}):
+    if is_formula_or_code_block(normalized) or is_code_row_text(normalized) or is_code_line_number_block(normalized) or should_preserve_as_image({"text": normalized}):
         return True
-    width = candidate_box[2] - candidate_box[0]
-    height = candidate_box[3] - candidate_box[1]
-    seed_width = max(1.0, seed_box[2] - seed_box[0])
-    wide_row = width >= max(240.0, seed_width * 0.65)
+    if indented and w <= 260.0 and h <= 180.0 and len(normalized) <= 520:
+        return not (is_prose_row_text(normalized) and candidate_box[0] <= seed_box[0] + 160.0)
     if not wide_row:
-        return False
-    sentence_count = len(re.findall(r"[.!?][\"')\]）】”’]*", normalized))
-    return is_prose_row_text(normalized) and (height >= 30.0 or sentence_count >= 1 or len(normalized) >= 80)
+        return not is_prose_row_text(normalized) and len(normalized) <= 220 and h <= 80.0
+    return len(normalized) <= 220 and h <= 120.0
 
 
-def is_adjacent_visual_table_row_cell(seed_box, candidate_box, text: str, *, include_metric_columns=False) -> bool:
+def _is_table_caption_continuation(seed_box, candidate_box, text: str) -> bool:
     normalized = normalize_text(text)
-    if not normalized:
+    if not normalized or len(normalized) > 180 or is_table_region_terminator(seed_box, candidate_box, normalized):
         return False
-    min_height = max(1.0, min(seed_box[3] - seed_box[1], candidate_box[3] - candidate_box[1]))
-    if vertical_overlap(seed_box, candidate_box) < min_height * 0.45:
+    if not (-2.0 <= candidate_box[1] - seed_box[3] <= 18.0) or re.match(r"(?i)^(?:the|this|we|our|in|for|from)\b", normalized):
         return False
-    horizontal_gap = max(0.0, max(seed_box[0], candidate_box[0]) - min(seed_box[2], candidate_box[2]))
-    if horizontal_gap > 130.0 or candidate_box[2] - candidate_box[0] > 360.0:
-        return False
-    # Once a visual table owns a row, single-column metrics can belong to it
-    # even when a number alone resembles a heading or terminator.
-    if include_metric_columns and (is_numeric_metric_cell(normalized)
-                                   or is_multiline_numeric_table_column(normalized, metric_values=True)):
-        return True
-    if standalone_heading_number_text(normalized) or heuristic_heading_from_block({"text": normalized}):
-        return False
-    return (len(normalized) <= 520 and not is_prose_row_text(normalized)
-            and not is_table_region_terminator(seed_box, candidate_box, normalized))
-
-
-def has_intervening_wide_prose_block(seed_box, candidate_box, blocks, excluded_ids: set[str]) -> bool:
-    if vertical_overlap(seed_box, candidate_box) > 0:
-        return False
-    top = min(seed_box[3], candidate_box[3])
-    bottom = max(seed_box[1], candidate_box[1])
-    if bottom <= top:
-        return False
-    for block in blocks:
-        if block["id"] in excluded_ids:
-            continue
-        text = normalize_text(block.get("text", ""))
-        if not text:
-            continue
-        box = block_bbox(block)
-        wide_text = box[2] - box[0] >= 240.0 and len(text) >= 40
-        if not (is_prose_row_text(text) or wide_text):
-            continue
-        center_y = (box[1] + box[3]) / 2.0
-        if top <= center_y <= bottom and box[2] - box[0] >= 240.0:
-            return True
-    return False
-
-
-def is_nearby_table_header_cell(region_box, candidate_box, text: str) -> bool:
-    normalized = normalize_text(text)
-    if not normalized or len(normalized) > 100 or is_prose_row_text(normalized):
-        return False
-    if candidate_box[3] < region_box[1] - 48.0 or candidate_box[3] > region_box[1] + 6.0:
-        return False
-    if candidate_box[3] - candidate_box[1] > 56.0:
-        return False
-    return horizontal_overlap(region_box, candidate_box) >= 8.0
-
-
-def table_cells_above_caption(seed, blocks, consumed: set[str]) -> bool:
-    seed_box = block_bbox(seed)
-    for other in blocks:
-        if other["id"] == seed["id"]:
-            continue
-        seen = other["id"] in consumed
-        other_box = block_bbox(other)
-        max_gap = 140.0 if seen else 180.0
-        if not seed_box[1] - max_gap <= other_box[3] <= seed_box[1] + 8.0:
-            continue
-        if horizontal_overlap(seed_box, other_box) <= 0:
-            continue
-        text = normalize_text(other.get("text", ""))
-        if is_table_body_candidate(seed_box, other_box, text) or is_numeric_metric_cell(text):
-            return True
-        if not seen and text and (is_multiline_numeric_table_column(text) or visual_label_like_text(other)):
-            return True
-    return False
-
-
-def merge_adjacent_code_visual_regions(regions: list[dict]) -> list[dict]:
-    if len(regions) < 2:
-        return regions
-    merged: list[dict] = []
-    for region in sorted(regions, key=lambda item: (item["bbox"][1], item["bbox"][0])):
-        if (
-            merged
-            and merged[-1].get("has_code_seed")
-            and region.get("has_code_seed")
-            and region["bbox"][1] <= merged[-1]["bbox"][3] + 4.0
-            and horizontal_overlap(merged[-1]["bbox"], region["bbox"]) >= 20.0
-        ):
-            previous = merged[-1]
-            seen = set(previous["source_ids"])
-            previous["source_ids"].extend(source_id for source_id in region["source_ids"] if source_id not in seen)
-            previous["bbox"] = bbox_union([previous["bbox"], region["bbox"]])
-            previous["has_code_seed"] = True
-            previous["has_code_comment_seed"] = (
-                previous.get("has_code_comment_seed") or region.get("has_code_comment_seed")
-            )
-            continue
-        merged.append(dict(region))
-    return merged
-
-
-def visual_label_like_text(block) -> bool:
-    text = normalize_text(block.get("text", ""))
-    if not text or contains_visual_caption(text):
-        return False
-    if is_first_page_translatable_title_area_block(block):
-        return False
-    box = block_bbox(block)
-    width = box[2] - box[0]
-    height = box[3] - box[1]
-    if is_multiline_numeric_table_column(text):
-        return True
-    if is_running_header_fragment(block) or is_reference_heading(text) or standalone_heading_number_text(text):
-        return False
-    if is_heading_text(text) and not (height >= width * 1.6 or (len(text) <= 40 and width <= 180.0 and english_function_word_count(text) == 0)):
-        return False
-    if is_prose_row_text(text):
-        return False
-    if is_numeric_metric_cell(text) or is_fragmented_narrow_table_cell(block):
-        return True
-    compact = re.sub(r"\s+", "", text)
-    if re.fullmatch(r"[\d,.]+", compact):
-        return True
-    if re.search(r"[.!?][\"')\]）】”’]*\s*$", text):
-        return False
-    if len(compact) <= 28 and re.fullmatch(r"[\w\[\]#,+\-_/().·•]+", compact):
-        return True
-    if "\n" in text and len(text) <= 180 and english_function_word_count(text) == 0:
-        return True
-    if is_non_prose_identifier_text(text):
-        return True
-    words = latin_words(text)
-    return len(words) <= 8 and english_function_word_count(text) == 0 and len(text) <= 120
+    return horizontal_overlap(seed_box, candidate_box) >= max(20.0, min(seed_box[2] - seed_box[0], candidate_box[2] - candidate_box[0]) * 0.45)
 
 
 def is_multiline_numeric_table_column(text: str, *, metric_values=False) -> bool:
@@ -805,213 +410,214 @@ def is_multiline_numeric_table_column(text: str, *, metric_values=False) -> bool
     return len(lines) >= 2 and all(re.fullmatch(pattern, line) for line in lines)
 
 
-def expand_visual_regions_with_upper_labels(blocks, regions: list[dict], *, max_gap: float = 100.0) -> list[dict]:
-    if not regions:
+def is_adjacent_visual_table_row_cell(seed_box, candidate_box, text: str, *, include_metric_columns=False) -> bool:
+    normalized = normalize_text(text)
+    if not normalized:
+        return False
+    min_h = max(1.0, min(seed_box[3] - seed_box[1], candidate_box[3] - candidate_box[1]))
+    if vertical_overlap(seed_box, candidate_box) < min_h * 0.45:
+        return False
+    if max(0.0, max(seed_box[0], candidate_box[0]) - min(seed_box[2], candidate_box[2])) > 130.0 or candidate_box[2] - candidate_box[0] > 360.0:
+        return False
+    if include_metric_columns and (is_numeric_metric_cell(normalized) or is_multiline_numeric_table_column(normalized, metric_values=True)):
+        return True
+    if standalone_heading_number_text(normalized) or heuristic_heading_from_block({"text": normalized}):
+        return False
+    return len(normalized) <= 520 and not is_prose_row_text(normalized) and not is_table_region_terminator(seed_box, candidate_box, normalized)
+
+
+def _has_intervening_wide_prose_block(seed_box, candidate_box, blocks, excluded_ids: set[str]) -> bool:
+    if vertical_overlap(seed_box, candidate_box) > 0:
+        return False
+    top, bottom = min(seed_box[3], candidate_box[3]), max(seed_box[1], candidate_box[1])
+    if bottom <= top:
+        return False
+    for block in blocks:
+        if block["id"] in excluded_ids or not (text := normalize_text(block.get("text", ""))):
+            continue
+        box = block_bbox(block)
+        if box[2] - box[0] >= 240.0 and top <= (box[1] + box[3]) / 2.0 <= bottom and (is_prose_row_text(text) or len(text) >= 40):
+            return True
+    return False
+
+
+def _table_cells_above_caption(seed, blocks, consumed: set[str]) -> bool:
+    sbox = block_bbox(seed)
+    for other in blocks:
+        if other["id"] == seed["id"]:
+            continue
+        seen = other["id"] in consumed
+        obox = block_bbox(other)
+        if not (sbox[1] - (140.0 if seen else 180.0) <= obox[3] <= sbox[1] + 8.0) or horizontal_overlap(sbox, obox) <= 0:
+            continue
+        text = normalize_text(other.get("text", ""))
+        if is_table_body_candidate(sbox, obox, text) or is_numeric_metric_cell(text) or (not seen and text and (is_multiline_numeric_table_column(text) or _is_visual_label_block(other))):
+            return True
+    return False
+
+
+def _merge_adjacent_code_visual_regions(regions: list[dict]) -> list[dict]:
+    if len(regions) < 2:
         return regions
+    merged: list[dict] = []
+    for region in sorted(regions, key=lambda item: (item["bbox"][1], item["bbox"][0])):
+        if (
+            merged and merged[-1].get("has_code_seed") and region.get("has_code_seed")
+            and region["bbox"][1] <= merged[-1]["bbox"][3] + 4.0
+            and horizontal_overlap(merged[-1]["bbox"], region["bbox"]) >= 20.0
+        ):
+            prev = merged[-1]
+            prev["source_ids"] = list(dict.fromkeys([*prev["source_ids"], *region["source_ids"]]))
+            prev["bbox"] = bbox_union([prev["bbox"], region["bbox"]])
+            prev["has_code_comment_seed"] = prev.get("has_code_comment_seed") or region.get("has_code_comment_seed")
+        else:
+            merged.append(dict(region))
+    return merged
+
+
+def _is_visual_label_block(block, *, caption_box=None) -> bool:
+    text = normalize_text(block.get("text", ""))
+    if not text or contains_visual_caption(text) or is_running_header_fragment(block):
+        return False
+    box = block_bbox(block)
+    w, h = box[2] - box[0], box[3] - box[1]
+    if caption_box is not None:
+        if is_page_number(text) or re.search(r"(?i)\b(?:abstract|introduction|references)\b", text):
+            return False
+        if box[3] >= caption_box[1] - 2.0 or w > 180.0 or h > 92.0 or len(text) > 120:
+            return False
+        if is_formula_or_code_block(text) or any(0x1D400 <= ord(c) <= 0x1D7FF for c in text) or text in {"…", "⊕"}:
+            return True
+        words = latin_words(text)
+        return (
+            (len(words) <= 1 and bool(re.fullmatch(r"[A-Za-z,.;:'\"!?()<>_\-/\s]{1,18}", text)))
+            or (1 <= len(words) <= 4 and ((w <= 120.0 and h <= 55.0) or english_function_word_count(text) == 0))
+            or bool(re.fullmatch(r"[A-Za-z0-9 ._+:/%#?=&~×,;()[\]'\"!-]{1,40}", text))
+        )
+    if _is_first_page_translatable_title_area_block(block):
+        return False
+    if is_multiline_numeric_table_column(text):
+        return True
+    if is_reference_heading(text) or standalone_heading_number_text(text) or is_prose_row_text(text):
+        return False
+    if is_heading_text(text) and not (h >= w * 1.6 or (len(text) <= 40 and w <= 180.0 and english_function_word_count(text) == 0)):
+        return False
+    if is_numeric_metric_cell(text) or is_fragmented_narrow_table_cell(block):
+        return True
+    compact = re.sub(r"\s+", "", text)
+    if re.fullmatch(r"[\d,.]+", compact):
+        return True
+    if re.search(r"[.!?][\"')\]）】”’]*\s*$", text):
+        return False
+    if (len(compact) <= 28 and re.fullmatch(r"[\w\[\]#,+\-_/().·•]+", compact)) or is_non_prose_identifier_text(text):
+        return True
+    if "\n" in text and len(text) <= 180 and english_function_word_count(text) == 0:
+        return True
+    return len(latin_words(text)) <= 8 and english_function_word_count(text) == 0 and len(text) <= 120
+
+
+def _expand_and_detect_diagram_regions(blocks, regions: list[dict]) -> list[dict]:
     sorted_blocks = sorted(blocks, key=lambda item: (item["yMin"], item["xMin"]))
-    consumed = {source_id for region in regions for source_id in region["source_ids"]}
-    changed = True
+    existing_ids = {sid for region in regions for sid in region["source_ids"]}
+    for caption in sorted_blocks:
+        if not contains_visual_caption(caption.get("text", "")):
+            continue
+        cbox = block_bbox(caption)
+        search = (cbox[0] - 60.0, max(0.0, cbox[1] - 520.0), cbox[2] + 60.0, cbox[1] - 2.0)
+        group = [
+            b for b in sorted_blocks
+            if b["id"] not in existing_ids and b["id"] != caption["id"]
+            and bbox_contains_point(search, bbox_center(block_bbox(b)))
+            and _is_visual_label_block(b, caption_box=cbox)
+        ]
+        if not group:
+            continue
+        clusters: list[list[dict]] = []
+        bottom = None
+        for b in group:
+            box = block_bbox(b)
+            if clusters and bottom is not None and box[1] - bottom > DIAGRAM_LABEL_VERTICAL_CLUSTER_GAP_PT:
+                clusters.append([b])
+                bottom = box[3]
+            else:
+                if not clusters:
+                    clusters.append([])
+                clusters[-1].append(b)
+                bottom = max(bottom if bottom is not None else box[3], box[3])
+        group = max(clusters, key=lambda items: bbox_union([block_bbox(b) for b in items])[3])
+        if len(group) < 3:
+            continue
+        rbox = bbox_union([block_bbox(b) for b in group])
+        rw, rh, gap = rbox[2] - rbox[0], rbox[3] - rbox[1], cbox[1] - rbox[3]
+        if rw < 160.0 or (len(group) < 8 and (gap < 60.0 or rh > 180.0)) or (len(group) >= 8 and (rh < 80.0 or (rbox[1] > cbox[1] - 260.0 and rh < 180.0))):
+            continue
+        source_ids = [b["id"] for b in group]
+        existing_ids.update(source_ids)
+        regions.append({"source_ids": source_ids, "bbox": rbox, "has_code_seed": False, "has_caption_seed": False, "has_row_cell_seed": False, "has_diagram_seed": True})
+
+    changed = bool(regions)
     while changed:
         changed = False
         for region in sorted(regions, key=lambda item: (item["bbox"][1], item["bbox"][0])):
-            region_box = region["bbox"]
-            group = []
-            for block in sorted_blocks:
-                if block["id"] in consumed:
-                    continue
-                if is_standalone_heading_pair_member(block, sorted_blocks):
-                    continue
-                if not visual_label_like_text(block):
-                    continue
-                box = block_bbox(block)
-                if box[3] > region_box[1] + 8.0:
-                    continue
-                if region_box[1] - box[3] > max_gap:
-                    continue
-                required_overlap = min(4.0, max(0.5, (box[2] - box[0]) * 0.5))
-                if horizontal_overlap(region_box, box) < required_overlap:
-                    continue
-                group.append(block)
-            if not group:
-                continue
-            group.sort(key=lambda item: (item["yMin"], item["xMin"]))
-            region["source_ids"].extend(block["id"] for block in group)
-            region["source_ids"] = list(dict.fromkeys(region["source_ids"]))
-            region["bbox"] = bbox_union([region["bbox"], *(block_bbox(block) for block in group)])
-            consumed.update(block["id"] for block in group)
-            changed = True
-    return regions
-
-
-def diagram_label_candidate_above_caption(block, caption_box) -> bool:
-    text = normalize_text(block.get("text", ""))
-    if not text or is_page_number(text) or contains_visual_caption(text):
-        return False
-    if is_running_header_fragment(block):
-        return False
-    if re.search(r"(?i)\b(abstract|introduction|references)\b", text):
-        return False
-    box = block_bbox(block)
-    if box[3] >= caption_box[1] - 2.0:
-        return False
-    width = box[2] - box[0]
-    height = box[3] - box[1]
-    if width > 180.0 or height > 92.0 or len(text) > 120:
-        return False
-    if is_formula_or_code_block(text):
-        return True
-    if any(0x1D400 <= ord(char) <= 0x1D7FF for char in text):
-        return True
-    words = latin_words(text)
-    if len(words) <= 1 and re.fullmatch(r"[A-Za-z,.;:'\"!?()<>_\-/\s]{1,18}", text):
-        return True
-    if 1 <= len(words) <= 4 and width <= 120.0 and height <= 55.0:
-        return True
-    if 1 <= len(words) <= 4 and english_function_word_count(text) == 0:
-        return True
-    if re.fullmatch(r"[A-Za-z0-9 ._+:/%#?=&~×,;()[\]'\"!-]{1,40}", text):
-        return True
-    return text in {"…", "⊕"}
-
-
-def nearest_caption_label_cluster(group: list[dict]) -> list[dict]:
-    if not group:
-        return []
-    clusters = []
-    current = []
-    current_bottom = None
-    for block in sorted(group, key=lambda item: (item["yMin"], item["xMin"])):
-        box = block_bbox(block)
-        if (
-            current
-            and current_bottom is not None
-            and box[1] - current_bottom > DIAGRAM_LABEL_VERTICAL_CLUSTER_GAP_PT
-        ):
-            clusters.append(current)
-            current = []
-            current_bottom = None
-        current.append(block)
-        current_bottom = max(current_bottom if current_bottom is not None else box[3], box[3])
-    if current:
-        clusters.append(current)
-    return max(clusters, key=lambda items: bbox_union([block_bbox(block) for block in items])[3])
-
-
-def diagram_regions_above_visual_captions(blocks, existing_regions: list[dict]) -> list[dict]:
-    existing_ids = {source_id for region in existing_regions for source_id in region["source_ids"]}
-    sorted_blocks = sorted(blocks, key=lambda item: (item["yMin"], item["xMin"]))
-    regions = []
-    for caption in sorted_blocks:
-        caption_text = normalize_text(caption.get("text", ""))
-        if not contains_visual_caption(caption_text):
-            continue
-        caption_box = block_bbox(caption)
-        top_limit = max(0.0, caption_box[1] - 520.0)
-        search = (
-            caption_box[0] - 60.0,
-            top_limit,
-            caption_box[2] + 60.0,
-            caption_box[1] - 2.0,
-        )
-        group = []
-        for block in sorted_blocks:
-            if block["id"] in existing_ids or block["id"] == caption["id"]:
-                continue
-            box = block_bbox(block)
-            center = bbox_center(box)
-            if not (search[0] <= center[0] <= search[2] and search[1] <= center[1] <= search[3]):
-                continue
-            if diagram_label_candidate_above_caption(block, caption_box):
-                group.append(block)
-        group = nearest_caption_label_cluster(group)
-        if len(group) < 3:
-            continue
-        region_box = bbox_union([block_bbox(block) for block in group])
-        region_width = region_box[2] - region_box[0]
-        region_height = region_box[3] - region_box[1]
-        gap_to_caption = caption_box[1] - region_box[3]
-        if len(group) < 8:
-            if region_width < 160.0 or gap_to_caption < 60.0 or region_height > 180.0:
-                continue
-        else:
-            if region_width < 160.0 or region_height < 80.0:
-                continue
-            if region_box[1] > caption_box[1] - 260.0 and region_height < 180.0:
-                continue
-        source_ids = [block["id"] for block in group]
-        existing_ids.update(source_ids)
-        regions.append(
-            {
-                "source_ids": source_ids,
-                "bbox": region_box,
-                "has_code_seed": False,
-                "has_caption_seed": False,
-                "has_row_cell_seed": False,
-                "has_diagram_seed": True,
-            }
-        )
+            rbox = region["bbox"]
+            group = [
+                b for b in sorted_blocks
+                if b["id"] not in existing_ids
+                and not is_standalone_heading_pair_member(b, sorted_blocks)
+                and _is_visual_label_block(b)
+                and (box := block_bbox(b))[3] <= rbox[1] + 8.0
+                and rbox[1] - box[3] <= 100.0
+                and horizontal_overlap(rbox, box) >= min(4.0, max(0.5, (box[2] - box[0]) * 0.5))
+            ]
+            if group:
+                region["source_ids"] = list(dict.fromkeys([*region["source_ids"], *(b["id"] for b in group)]))
+                region["bbox"] = bbox_union([rbox, *(block_bbox(b) for b in group)])
+                existing_ids.update(b["id"] for b in group)
+                changed = True
     return regions
 
 
 def build_visual_regions(blocks) -> list[dict]:
-    regions = []
-    consumed = set()
+    regions, consumed = [], set()
     references = reference_block_ids(blocks)
     sorted_blocks = sorted(blocks, key=lambda item: (item["yMin"], item["xMin"]))
+    texts = {b["id"]: normalize_text(b.get("text", "")) for b in sorted_blocks}
     for block in sorted_blocks:
-        if block["id"] in consumed or block["id"] in references:
+        bid = block["id"]
+        text = texts[bid]
+        if bid in consumed or bid in references or not text:
             continue
-        text = normalize_text(block.get("text", ""))
-        if not text:
-            continue
-        short_source_fragment = source_is_short_continuation_fragment(block)
-        appendix_heading_marker = has_appendix_heading_title_to_right(block, sorted_blocks)
+        short_frag = source_is_short_continuation_fragment(block)
+        appendix_marker = has_appendix_heading_title_to_right(block, sorted_blocks)
         explicit_image = (
             should_preserve_as_image(block)
             and not is_standalone_equation_label(text)
             and not is_body_enumeration_line(text)
-            and (not short_source_fragment or is_numeric_metric_cell(text))
-            and not appendix_heading_marker
+            and (not short_frag or is_numeric_metric_cell(text))
+            and not appendix_marker
         )
         has_caption = contains_visual_caption(text)
         caption_seed = has_caption and not is_large_prose_block(block, text)
         row_cell_seed = is_numeric_metric_cell(text) or is_fragmented_narrow_table_cell(block)
-        formula_like = is_formula_like(text)
-        code_comment_seed = (
-            is_code_comment_delimiter_text(text)
-            or (
-                (is_code_comment_marker_text(text) or is_inline_code_comment_prose_text(text))
-                and code_comment_has_delimiter_context(block, sorted_blocks)
-            )
+        code_comment_seed = is_code_comment_delimiter_text(text) or (
+            (is_code_comment_marker_text(text) or _is_inline_code_comment_prose_text(text))
+            and code_comment_has_delimiter_context(block, sorted_blocks)
         )
-        non_prose_seed_allowed = (
-            not is_body_enumeration_line(text)
-            and not short_source_fragment
-            and not appendix_heading_marker
-            and not is_heading_text(text)
-            and not is_first_page_translatable_title_area_block(block)
+        non_prose_allowed = not (
+            is_body_enumeration_line(text) or short_frag or appendix_marker
+            or is_heading_text(text) or _is_first_page_translatable_title_area_block(block)
         )
-        code_seed = non_prose_seed_allowed and (
-            is_code_listing_block(text)
-            or (is_code_row_text(text) and not formula_like)
-            or code_comment_seed
-        )
-        formula_seed = (
-            non_prose_seed_allowed
-            and (is_formula_or_code_block(text) or is_code_row_text(text))
-            and not is_standalone_equation_label(text)
-        )
-        is_visual_seed = explicit_image or caption_seed or formula_seed or code_comment_seed
-        if not is_visual_seed:
+        code_seed = non_prose_allowed and (is_code_listing_block(text) or (is_code_row_text(text) and not is_formula_like(text)) or code_comment_seed)
+        formula_seed = non_prose_allowed and (is_formula_or_code_block(text) or is_code_row_text(text)) and not is_standalone_equation_label(text)
+        if not (explicit_image or caption_seed or formula_seed or code_comment_seed):
             continue
+
         seed_box = block_bbox(block)
         table_seed = is_table_caption(text) and caption_seed
+        has_table_cells_above = _table_cells_above_caption(block, sorted_blocks, consumed) if table_seed else False
         if table_seed:
-            has_table_cells_above = table_cells_above_caption(block, sorted_blocks, consumed)
-            if has_table_cells_above:
-                search = (seed_box[0] - 260.0, seed_box[1] - 140.0, seed_box[2] + 260.0, seed_box[3] + 28.0)
-            else:
-                search = (seed_box[0] - 260.0, seed_box[1] - 20.0, seed_box[2] + 260.0, seed_box[3] + 640.0)
+            search = (seed_box[0] - 260.0, seed_box[1] - (140.0 if has_table_cells_above else 20.0),
+                      seed_box[2] + 260.0, seed_box[3] + (28.0 if has_table_cells_above else 640.0))
         elif has_caption:
             search = (seed_box[0] - 180.0, seed_box[1] - 60.0, seed_box[2] + 180.0, seed_box[3] + 28.0)
         elif row_cell_seed:
@@ -1022,120 +628,80 @@ def build_visual_regions(blocks) -> list[dict]:
             search = expanded_bbox(seed_box, pad_x=35.0, pad_y=18.0)
         else:
             search = expanded_bbox(seed_box, pad_x=10.0, pad_y=8.0)
-        group = []
-        group_has_code_comment_prose = False
-        code_comment_marker_search = expanded_bbox(search, pad_y=CODE_COMMENT_MARKER_CONTEXT_Y_PT)
+
+        group, group_has_comment = [], False
+        comment_search = expanded_bbox(search, pad_y=CODE_COMMENT_MARKER_CONTEXT_Y_PT)
         for other in sorted_blocks:
-            other_text = normalize_text(other.get("text", ""))
-            if not other_text or other["id"] in consumed:
+            oid, otext = other["id"], texts[other["id"]]
+            if not otext or oid in consumed or is_running_header_fragment(other):
                 continue
-            if other["id"] != block["id"] and other["id"] in references:
+            if oid != bid and (oid in references or contains_visual_caption(otext) or _is_first_page_translatable_title_area_block(other)):
                 continue
-            if is_running_header_fragment(other):
+            obox = block_bbox(other)
+            in_search = bbox_intersects(search, obox) and bbox_contains_point(search, bbox_center(obox))
+            comment_prose = code_seed and _is_code_comment_prose_block(other, sorted_blocks, comment_search)
+            if not (in_search or comment_prose):
                 continue
-            if other["id"] != block["id"] and contains_visual_caption(other_text):
+            if row_cell_seed and oid != bid and _has_intervening_wide_prose_block(seed_box, obox, sorted_blocks, {bid, oid}):
                 continue
-            if other["id"] != block["id"] and is_first_page_translatable_title_area_block(other):
+            if row_cell_seed and is_adjacent_visual_table_row_cell(seed_box, obox, otext):
+                group.append(other)
                 continue
-            other_box = block_bbox(other)
-            in_region_search = bbox_intersects(search, other_box) and bbox_contains_point(search, bbox_center(other_box))
-            code_comment_prose = (
-                code_seed
-                and is_code_comment_prose_block(other, sorted_blocks, code_comment_marker_search)
+            if table_seed:
+                if oid != bid:
+                    if is_standalone_heading_pair_member(other, sorted_blocks):
+                        continue
+                    if is_table_region_terminator(seed_box, obox, otext):
+                        break
+                    if not _is_table_caption_continuation(seed_box, obox, otext) and (
+                        (has_table_cells_above and is_large_prose_block(other, otext)) or not is_table_body_candidate(seed_box, obox, otext)
+                    ):
+                        continue
+                group.append(other)
+                continue
+            visual_body_allowed = not is_standalone_equation_label(otext) and not source_is_short_continuation_fragment(other)
+            visual_text = (
+                contains_visual_caption(otext)
+                or (visual_body_allowed and (is_formula_or_code_block(otext) or is_code_row_text(otext) or (should_preserve_as_image(other) and not is_body_enumeration_line(otext))))
+                or (formula_seed and oid != bid and _is_formula_atom_fragment(otext))
             )
-            if in_region_search or code_comment_prose:
-                if row_cell_seed and other["id"] != block["id"] and has_intervening_wide_prose_block(
-                    seed_box,
-                    other_box,
-                    sorted_blocks,
-                    {block["id"], other["id"]},
-                ):
-                    continue
-                if row_cell_seed and is_adjacent_visual_table_row_cell(seed_box, other_box, other_text):
-                    group.append(other)
-                    continue
-                if table_seed:
-                    if other["id"] != block["id"]:
-                        if is_standalone_heading_pair_member(other, sorted_blocks):
-                            continue
-                        if is_table_region_terminator(seed_box, other_box, other_text):
-                            break
-                        if is_table_caption_continuation(seed_box, other_box, other_text):
-                            group.append(other)
-                            continue
-                        if has_table_cells_above and is_large_prose_block(other, other_text):
-                            continue
-                        if not is_table_body_candidate(seed_box, other_box, other_text):
-                            continue
-                    group.append(other)
-                    continue
-                short_fragment = len(other_text) <= 140
-                visual_body_allowed = (
-                    not is_standalone_equation_label(other_text)
-                    and not source_is_short_continuation_fragment(other)
-                )
-                visual_text = (
-                    contains_visual_caption(other_text)
-                    or (
-                        visual_body_allowed
-                        and (
-                            is_formula_or_code_block(other_text)
-                            or is_code_row_text(other_text)
-                            or (should_preserve_as_image(other) and not is_body_enumeration_line(other_text))
-                        )
-                    )
-                    or (
-                        formula_seed
-                        and other["id"] != block["id"]
-                        and is_formula_atom_fragment(other_text)
-                    )
-                )
-                code_line_number = code_seed and is_code_line_number_block(other_text)
-                if (
-                    other["id"] != block["id"]
-                    and (standalone_heading_number_text(other_text) or heuristic_heading_from_block({"text": other_text}))
-                    and not code_line_number
-                ):
-                    continue
-                if other["id"] != block["id"] and has_standalone_heading_number_to_left(other, sorted_blocks):
-                    continue
-                if visual_text or code_line_number or code_comment_prose or (short_fragment and (code_seed or not formula_seed)):
-                    group.append(other)
-                    group_has_code_comment_prose = group_has_code_comment_prose or code_comment_prose
-        if not group:
-            group = [block]
+            code_line_num = code_seed and is_code_line_number_block(otext)
+            if oid != bid and (
+                ((standalone_heading_number_text(otext) or heuristic_heading_from_block({"text": otext})) and not code_line_num)
+                or has_standalone_heading_number_to_left(other, sorted_blocks)
+            ):
+                continue
+            if visual_text or code_line_num or comment_prose or (len(otext) <= 140 and (code_seed or not formula_seed)):
+                group.append(other)
+                group_has_comment = group_has_comment or comment_prose
+
+        group = group or [block]
         if row_cell_seed:
-            region_box = bbox_union([block_bbox(item) for item in group])
-            group_ids = {item["id"] for item in group}
+            rbox = bbox_union([block_bbox(item) for item in group])
+            gids = {item["id"] for item in group}
             for other in sorted_blocks:
-                if other["id"] in consumed or other["id"] in group_ids:
+                oid, otext = other["id"], texts[other["id"]]
+                if oid in consumed or oid in gids or not otext:
                     continue
-                other_text = normalize_text(other.get("text", ""))
-                if not other_text:
-                    continue
-                other_box = block_bbox(other)
-                if is_adjacent_visual_table_row_cell(region_box, other_box, other_text):
+                obox = block_bbox(other)
+                is_header = (
+                    len(otext) <= 100 and not is_prose_row_text(otext)
+                    and rbox[1] - 48.0 <= obox[3] <= rbox[1] + 6.0
+                    and obox[3] - obox[1] <= 56.0 and horizontal_overlap(rbox, obox) >= 8.0
+                )
+                if is_adjacent_visual_table_row_cell(rbox, obox, otext) or is_header:
                     group.append(other)
-                    group_ids.add(other["id"])
-                    continue
-                if is_nearby_table_header_cell(region_box, other_box, other_text):
-                    group.append(other)
-                    group_ids.add(other["id"])
+                    gids.add(oid)
             group.sort(key=lambda item: (item["yMin"], item["xMin"]))
-        group_ids = {item["id"] for item in group}
-        consumed.update(group_ids)
-        region_box = bbox_union([block_bbox(item) for item in group])
-        region_record = {
+        consumed.update(item["id"] for item in group)
+        record = {
             "source_ids": [item["id"] for item in group],
-            "bbox": region_box,
+            "bbox": bbox_union([block_bbox(item) for item in group]),
             "has_code_seed": code_seed,
             "has_caption_seed": caption_seed,
             "has_row_cell_seed": row_cell_seed,
         }
-        if code_seed and group_has_code_comment_prose:
-            region_record["has_code_comment_seed"] = True
-        regions.append(region_record)
-    regions = merge_adjacent_code_visual_regions(regions)
-    regions.extend(diagram_regions_above_visual_captions(blocks, regions))
-    regions = expand_visual_regions_with_upper_labels(blocks, regions)
-    return regions
+        if code_seed and group_has_comment:
+            record["has_code_comment_seed"] = True
+        regions.append(record)
+    return _expand_and_detect_diagram_regions(blocks, _merge_adjacent_code_visual_regions(regions))

@@ -622,23 +622,6 @@ class RegionExtractionModuleTests(unittest.TestCase):
         self.assertTrue({f"p016b{idx:04d}" for idx in range(2, 13)} <= visual_ids)
         self.assertNotIn("p016b0001", visual_ids)
 
-    def test_build_ocr_preserve_groups_preserves_formula_lines(self):
-        ocr_lines = [
-            {
-                "idx": 0,
-                "text": "x_i = sum(a_i * b_i) + c_i",
-                "x0_px": 100,
-                "y0_px": 200,
-                "x1_px": 320,
-                "y1_px": 230,
-                "width_px": 220,
-                "center_x_px": 210,
-            }
-        ]
-        groups, preserved = regions.build_ocr_preserve_groups(ocr_lines, 1000, 1400)
-        self.assertEqual(len(groups), 1)
-        self.assertIn(0, preserved)
-
     def test_build_visual_regions_does_not_absorb_standalone_equation_label(self):
         blocks = [
             block("p001b0001", 1, "x_i = y_i + z_i", x0=100, y0=100, x1=260, y1=120),
@@ -651,6 +634,25 @@ class RegionExtractionModuleTests(unittest.TestCase):
         }
         self.assertIn("p001b0001", visual_ids)
         self.assertNotIn("p001b0002", visual_ids)
+
+    def test_single_line_prose_with_percentages_libraries_or_labels_stays_translatable(self):
+        samples = [
+            "50% of the benchmarks run faster on the new hardware.",
+            "95% confidence intervals are shown across all five runs.",
+            "The runtime loads libc.so.6 dynamically during startup.",
+            "Proof: The bound follows from induction.",
+        ]
+        blocks = [block(f"p001b{i:04d}", 1, text, x0=72, y0=100 + i * 30, x1=520, y1=120 + i * 30)
+                  for i, text in enumerate(samples, 1)]
+        self.assertEqual(regions.build_visual_regions(blocks), [])
+        for text in samples:
+            self.assertFalse(classify.is_code_row_text(text), text)
+            self.assertTrue(classify.is_prose_row_text(text), text)
+            self.assertTrue(classify.source_requires_chinese_translation(text), text)
+
+    def test_narrow_multiline_prose_is_not_classified_as_visual_label(self):
+        narrow_prose = block("p001b0001", 1, "The\nmodel\nlearns\nfrom\nthe\ndata", x0=50, y0=100, x1=120, y1=160)
+        self.assertFalse(regions._is_visual_label_block(narrow_prose))
 
 
 if __name__ == "__main__":

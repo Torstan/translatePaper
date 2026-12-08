@@ -94,11 +94,7 @@ def bbox_intersects(left: Sequence[float], right: Sequence[float]) -> bool:
 
 
 def bbox_overlap_area(left: Sequence[float], right: Sequence[float]) -> float:
-    intersection = bbox_intersection(left, right)
-    if intersection is None:
-        return 0.0
-    x0, y0, x1, y1 = intersection
-    return (x1 - x0) * (y1 - y0)
+    return bbox_overlap_width(left, right) * bbox_overlap_height(left, right)
 
 
 def subtract_bbox(rect, exclusion) -> list[tuple[float, float, float, float]]:

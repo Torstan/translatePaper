@@ -861,62 +861,6 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertNotIn("style_hierarchy", {issue.category for issue in issues})
 
 
-class VisualQaRenderTests(unittest.TestCase):
-    def test_render_pdf_pages_to_png_uses_fitz_and_reports_paths(self):
-        class FakePixmap:
-            def save(self, path):
-                Path(path).write_bytes(b"png")
-
-        class FakePage:
-            def get_pixmap(self, matrix, alpha):
-                self.matrix = matrix
-                self.alpha = alpha
-                return FakePixmap()
-
-        class FakeDoc:
-            page_count = 2
-
-            def __init__(self):
-                self.loaded_pages = []
-                self.closed = False
-
-            def load_page(self, index):
-                self.loaded_pages.append(index)
-                return FakePage()
-
-            def close(self):
-                self.closed = True
-
-        class FakeFitz:
-            def __init__(self):
-                self.doc = FakeDoc()
-
-            def Matrix(self, x_scale, y_scale):
-                return (x_scale, y_scale)
-
-            def open(self, pdf_path):
-                self.pdf_path = pdf_path
-                return self.doc
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            pdf_path = Path(tmp_dir) / "source.pdf"
-            output_dir = Path(tmp_dir) / "rendered"
-            fake_fitz = FakeFitz()
-
-            with patch.object(qa_visual, "load_fitz", return_value=fake_fitz):
-                paths = qa_visual.render_pdf_pages_to_png(
-                    pdf_path,
-                    output_dir,
-                    page_numbers={2: 2, 1: 1},
-                    dpi=72,
-                )
-
-            self.assertEqual([path.name for path in paths], ["page-001.png", "page-002.png"])
-            self.assertTrue(all(path.exists() for path in paths))
-            self.assertEqual(fake_fitz.doc.loaded_pages, [0, 1])
-            self.assertTrue(fake_fitz.doc.closed)
-
-
 class VisualQaReportTests(unittest.TestCase):
     def test_report_agrees_for_live_plan_and_saved_artifact(self):
         plan = render_plan.PageRenderPlan(
@@ -1044,36 +988,6 @@ class VisualQaReportTests(unittest.TestCase):
         self.assertEqual(report_json["issues"][1]["source_ids"], ["p002b0003"])
         self.assertIn("# Visual QA Report", report_md)
         self.assertIn("blank_clip", report_md)
-
-    def test_generate_visual_qa_report_invokes_png_rendering_when_pdf_given(self):
-        plan = {
-            "page_num": 4,
-            "render_items": [],
-            "coverage_ledger": [],
-            "protected_regions": [],
-            "validation_results": [],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-004.render-plan.json"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-            pdf_path = tmp_path / "translated.pdf"
-            pdf_path.write_bytes(b"%PDF-1.4\n")
-
-            with patch.object(
-                qa_visual,
-                "render_pdf_pages_to_png",
-                return_value=[tmp_path / "rendered" / "page-004.png"],
-            ) as render_mock:
-                report = qa_visual.generate_visual_qa_report(
-                    [plan_path],
-                    output_dir=tmp_path,
-                    translated_pdf_path=pdf_path,
-                )
-                report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-
-        render_mock.assert_called_once()
-        self.assertEqual(report_json["rendered_png_paths"]["4"], str(tmp_path / "rendered" / "page-004.png"))
 
     def test_report_collects_geometry_style_and_source_image_findings(self):
         plan = PageRenderPlan(14, page_size=(100, 100), items=[

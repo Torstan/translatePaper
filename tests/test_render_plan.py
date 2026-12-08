@@ -395,7 +395,6 @@ class RenderPlanClassificationTests(unittest.TestCase):
 
         source_block = block("p001b0012", 1, body, x0=306, y0=445, x1=561, y1=724)
 
-        self.assertFalse(classify.reference_signature(body)["reference_like"])
         self.assertFalse(classify.looks_like_reference_item(body))
         self.assertFalse(classify.block_looks_like_reference_continuation(source_block))
         self.assertEqual(classify.reference_block_ids([source_block]), set())
@@ -417,32 +416,19 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertFalse(classify.looks_like_reference_item(body))
         self.assertEqual(classify.reference_block_ids([source_block]), set())
 
-    def test_reference_signature_extracts_bibliographic_components(self):
-        signature = classify.reference_signature(
+    def test_reference_classifier_recognizes_bibliographic_entries_and_continuations(self):
+        entry = (
             "Wilson L Taylor. 1953. Cloze procedure: A new tool for measuring readability. "
             "Journalism Bulletin, 30(4):415-433."
         )
+        self.assertTrue(classify.starts_reference_item(entry))
+        self.assertTrue(classify.looks_like_reference_item(entry))
+        self.assertTrue(classify.looks_like_reference_item("machine translation. CoRR, abs/1406.1078, 2014."))
+        self.assertTrue(classify.block_looks_like_reference_continuation(
+            block("p011b0002", 11, "machine translation. CoRR, abs/1406.1078, 2014.")
+        ))
 
-        self.assertEqual(signature["authors"], "Wilson L Taylor")
-        self.assertEqual(signature["title"], "Cloze procedure: A new tool for measuring readability")
-        self.assertEqual(signature["venue"], "Journalism Bulletin")
-        self.assertEqual(signature["date"], "1953")
-        self.assertEqual(signature["volume_issue"], "30(4)")
-        self.assertEqual(signature["pages"], "415-433")
-        self.assertEqual(signature["pattern"], "authors+title+venue+date+pages")
-        self.assertTrue(signature["reference_like"])
-
-    def test_reference_signature_extracts_continuation_fragment(self):
-        signature = classify.reference_signature("machine translation. CoRR, abs/1406.1078, 2014.")
-
-        self.assertIsNone(signature["authors"])
-        self.assertEqual(signature["title"], "machine translation")
-        self.assertEqual(signature["venue"], "CoRR")
-        self.assertEqual(signature["date"], "2014")
-        self.assertEqual(signature["locator"], "abs/1406.1078")
-        self.assertTrue(signature["reference_like"])
-
-    def test_reference_coverage_entry_serializes_structured_signature(self):
+    def test_reference_coverage_entry_preserves_original_selectable_text(self):
         blocks = [
             block(
                 "p011b0001",
@@ -463,18 +449,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertEqual(entry["classification"], "reference")
         self.assertEqual(entry["render_kind"], "original_selectable_text")
         self.assertEqual(entry["fallback_reason"], "reference_original")
-        self.assertEqual(
-            entry["reference_signature"]["pattern"],
-            "authors+title+venue+date+pages",
-        )
-        self.assertEqual(entry["reference_signature"]["authors"], "Wilson L Taylor")
-        self.assertEqual(
-            entry["reference_signature"]["title"],
-            "Cloze procedure: A new tool for measuring readability",
-        )
-        self.assertEqual(entry["reference_signature"]["venue"], "Journalism Bulletin")
-        self.assertEqual(entry["reference_signature"]["date"], "1953")
-        self.assertEqual(entry["reference_signature"]["pages"], "415-433")
+        self.assertNotIn("reference_signature", entry)
 
     def test_reference_line_rendering_does_not_copy_adjacent_body_column(self):
         blocks = [
@@ -637,28 +612,17 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertIn("p012b0020", translated_ids)
         self.assertIn("p012b0021", translated_ids)
 
-    def test_reference_signature_rejects_body_sentence_with_venue_and_year(self):
-        text = "This sentence mentions ACL 2018 results in this section."
-
-        self.assertFalse(classify.reference_signature(text)["reference_like"])
-        self.assertFalse(classify.looks_like_reference_item(text))
-
-    def test_reference_signature_rejects_long_body_paragraph_with_inline_citations(self):
-        text = (
+    def test_reference_classifier_rejects_non_reference_text(self):
+        for text in (
+            "This sentence mentions ACL 2018 results in this section.",
             "Prior work showed effective transfer from supervised tasks with large datasets, "
             "such as natural language inference (Smith et al., 2017) and machine translation "
             "(Jones et al., 2017). Computer vision research also demonstrated the importance "
-            "of transfer learning from large pre-trained models."
-        )
-
-        self.assertFalse(classify.reference_signature(text)["reference_like"])
-        self.assertFalse(classify.looks_like_reference_item(text))
-
-    def test_reference_signature_rejects_decimal_table_cells_as_numbered_references(self):
-        text = "51.9 52.7\n59.1 59.2\n- 78.0"
-
-        self.assertFalse(classify.reference_signature(text)["reference_like"])
-        self.assertFalse(classify.looks_like_reference_item(text))
+            "of transfer learning from large pre-trained models.",
+            "51.9 52.7\n59.1 59.2\n- 78.0",
+        ):
+            with self.subTest(text=text[:30]):
+                self.assertFalse(classify.looks_like_reference_item(text))
 
     def test_numeric_section_heading_is_not_reference_item(self):
         blocks = [
