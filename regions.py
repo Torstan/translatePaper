@@ -5,13 +5,21 @@ from statistics import median
 
 from PIL import Image
 
-from geometry import bbox_intersects, bbox_overlap_area
-from geometry import bbox_overlap_area as overlap_area
+from geometry import (
+    bbox_area, bbox_center, bbox_contains_point, bbox_intersects, bbox_overlap_area,
+    bbox_overlap_height as vertical_overlap, bbox_overlap_width as horizontal_overlap,
+    bbox_union, block_bbox, clamp_bbox, clamped_expanded_bbox, expanded_bbox,
+    page_to_pixel_crop_box,
+)
 from classify import (
     NORMAL_TRANSLATED_CLASSES,
-    cjk_char_count,
     contains_visual_caption,
     english_function_word_count,
+    has_appendix_heading_title_to_right,
+    has_standalone_heading_number_to_left,
+    heuristic_heading_from_block,
+    is_standalone_heading_pair_member,
+    standalone_heading_number_text,
     is_body_enumeration_line,
     is_code_line_number_block,
     is_code_listing_block,
@@ -29,7 +37,6 @@ from classify import (
     is_non_prose_identifier_text,
     is_reference_heading,
     is_visual_caption,
-    is_visual_row_text,
     latin_words,
     normalize_text,
     reference_block_ids,
@@ -38,13 +45,8 @@ from classify import (
 )
 
 
-FORMULA_COLUMN_FRACTION = 0.52
-FORMULA_PAD_TOP_PX = 8
-FORMULA_PAD_BOTTOM_PX = 4
 FULL_PAGE_IMAGE_AREA_FRACTION = 0.70
 EDGE_ICON_MAX_SIZE_PT = 40.0
-HEURISTIC_HEADING_MAX_CHARS = 120
-HEADING_NUMBER_TITLE_MAX_GAP_PT = 90.0
 IMAGE_ROW_GROUP_MIN_COUNT = 3
 IMAGE_ROW_GROUP_MIN_SPAN_PT = 180.0
 IMAGE_ROW_GROUP_CENTER_TOLERANCE_PT = 18.0
@@ -63,53 +65,19 @@ CODE_COMMENT_MARKER_COLUMN_TOLERANCE_PT = 10.0
 CODE_COMMENT_MARKER_CONTEXT_Y_PT = 180.0
 
 
-def block_to_px_box(block, dpi: int, page_width: int, page_height: int, pad: int = 2):
+def bbox_to_px_box(bbox, dpi: int, page_width: int, page_height: int, pad: int = 3):
+    x0, y0, x1, y1 = bbox
     scale = dpi / 72.0
-    x0 = int(block["xMin"] * scale) - pad
-    y0 = int(block["yMin"] * scale) - pad
-    x1 = int(block["xMax"] * scale) + pad
-    y1 = int(block["yMax"] * scale) + pad
     return (
-        max(0, x0),
-        max(0, y0),
-        min(page_width, x1),
-        min(page_height, y1),
+        max(0, int(x0 * scale) - pad),
+        max(0, int(y0 * scale) - pad),
+        min(page_width, int(x1 * scale) + pad),
+        min(page_height, int(y1 * scale) + pad),
     )
 
 
-def protected_box_for_block(block, dpi: int, page_width: int, page_height: int):
-    x0, y0, x1, y1 = block_to_px_box(block, dpi, page_width, page_height, pad=3)
-    if is_formula_like(block.get("text", "")):
-        width = x1 - x0
-        center_x = (x0 + x1) / 2
-        if width < page_width * 0.45:
-            if center_x < page_width / 2:
-                x0, x1 = 0, int(page_width * FORMULA_COLUMN_FRACTION)
-            else:
-                x0, x1 = int(page_width * (1 - FORMULA_COLUMN_FRACTION)), page_width
-            y0 -= FORMULA_PAD_TOP_PX
-            y1 += FORMULA_PAD_BOTTOM_PX
-        else:
-            y0 -= 4
-            y1 += 4
-    return (
-        max(0, x0),
-        max(0, y0),
-        min(page_width, x1),
-        min(page_height, y1),
-    )
-
-
-def horizontal_overlap(box_a, box_b):
-    x0 = max(box_a[0], box_b[0])
-    x1 = min(box_a[2], box_b[2])
-    return max(0, x1 - x0)
-
-
-def vertical_overlap(box_a, box_b):
-    y0 = max(box_a[1], box_b[1])
-    y1 = min(box_a[3], box_b[3])
-    return max(0, y1 - y0)
+def block_to_px_box(block, dpi: int, page_width: int, page_height: int, pad: int = 2):
+    return bbox_to_px_box(block_bbox(block), dpi, page_width, page_height, pad)
 
 
 def build_ocr_preserve_groups(ocr_lines, page_width_px: int, page_height_px: int):
@@ -248,152 +216,71 @@ def grouped_image_row_clips(image_entries, page_size) -> list[dict]:
 
 
 def block_area_pt(block) -> float:
-    return max(0.0, block["xMax"] - block["xMin"]) * max(0.0, block["yMax"] - block["yMin"])
+    return bbox_area(block_bbox(block))
 
 
 def block_overlap_area_pt(a, b) -> float:
     return bbox_overlap_area(block_bbox(a), block_bbox(b))
 
 
-def block_bbox(block) -> tuple[float, float, float, float]:
-    return (block["xMin"], block["yMin"], block["xMax"], block["yMax"])
-
-
-def bbox_area(box) -> float:
-    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
-
-
-def bbox_union(boxes) -> tuple[float, float, float, float]:
-    return (
-        min(box[0] for box in boxes),
-        min(box[1] for box in boxes),
-        max(box[2] for box in boxes),
-        max(box[3] for box in boxes),
-    )
-
-
-def bbox_center(box) -> tuple[float, float]:
-    return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
-
-
-def bbox_contains_point(box, point) -> bool:
-    return box[0] <= point[0] <= box[2] and box[1] <= point[1] <= box[3]
-
-
-def expanded_bbox(box, pad_x: float = 0.0, pad_y: float = 0.0):
-    return (box[0] - pad_x, box[1] - pad_y, box[2] + pad_x, box[3] + pad_y)
-
-
-def merge_bbox_line_fragments(lines) -> list[dict]:
+def merge_bbox_line_fragments(lines, *, tolerance=2.2, keep_empty=False) -> list[dict]:
+    """Merge left-to-right fragments whose vertical centers describe one row."""
     rows = []
-    for line in sorted(lines, key=lambda item: ((item["bbox"][1] + item["bbox"][3]) / 2.0, item["bbox"][0])):
-        text = normalize_text(line.get("text", ""))
-        if not text:
+    for line in sorted(lines, key=lambda line: (bbox_center(line["bbox"])[1], line["bbox"][0])):
+        text = line["text"] if keep_empty else normalize_text(line.get("text", ""))
+        if not text and not keep_empty:
             continue
-        x0, y0, x1, y1 = line["bbox"]
-        center_y = (y0 + y1) / 2.0
-        target = None
-        for row in reversed(rows[-4:]):
-            if abs(center_y - row["center_y"]) <= 2.2:
-                target = row
-                break
-        if target is None:
-            rows.append({"center_y": center_y, "parts": [(x0, text, (x0, y0, x1, y1))]})
-        else:
-            target["parts"].append((x0, text, (x0, y0, x1, y1)))
-            centers = [(part[2][1] + part[2][3]) / 2.0 for part in target["parts"]]
-            target["center_y"] = median(centers)
+        center_y = bbox_center(line["bbox"])[1]
+        if not rows or center_y - median(bbox_center(box)[1] for box, _ in rows[-1]) > tolerance:
+            rows.append([])
+        rows[-1].append((line["bbox"], text))
 
     merged = []
     for row in rows:
-        parts = sorted(row["parts"], key=lambda item: item[0])
-        boxes = [part[2] for part in parts]
-        merged.append(
-            {
-                "text": normalize_text(" ".join(part[1] for part in parts)),
-                "bbox": bbox_union(boxes),
-            }
-        )
+        parts = sorted(row, key=lambda part: part[0][0])
+        merged.append({
+            "text": normalize_text(" ".join(text for _, text in parts)),
+            "bbox": bbox_union(box for box, _ in parts),
+        })
     return merged
 
 
-def clamped_expanded_bbox(box, page_size, pad_x: float = 0.0, pad_y: float = 0.0) -> tuple[float, float, float, float]:
-    page_width, page_height = page_size
-    x0, y0, x1, y1 = expanded_bbox(box, pad_x=pad_x, pad_y=pad_y)
+def load_optional_source_grayscale(path: str | Path | None, page_size) -> Image.Image | None:
+    """Return an owned grayscale image when this optional source can be decoded."""
+    if path is None or not Path(path).exists() or min(page_size) <= 0:
+        return None
+    try:
+        with Image.open(path) as source:
+            return source.convert("L")
+    except Exception:
+        return None
+
+
+def dark_pixel_bbox(image: Image.Image, bbox, page_size, *, darkness_threshold: int = 245):
+    """Find the page-coordinate bounds of dark pixels in a borrowed grayscale image."""
+    crop_box = page_to_pixel_crop_box(image.size, bbox, page_size)
+    if crop_box[2] <= crop_box[0] or crop_box[3] <= crop_box[1]:
+        return None
+    with image.crop(crop_box) as crop, crop.point(lambda gray: 255 if gray < darkness_threshold else 0) as mask:
+        bounds = mask.getbbox()
+    if bounds is None:
+        return None
+    scale_x, scale_y = image.width / page_size[0], image.height / page_size[1]
     return (
-        max(0.0, x0),
-        max(0.0, y0),
-        min(page_width, x1),
-        min(page_height, y1),
+        (crop_box[0] + bounds[0]) / scale_x, (crop_box[1] + bounds[1]) / scale_y,
+        (crop_box[0] + bounds[2]) / scale_x, (crop_box[1] + bounds[3]) / scale_y,
     )
-
-
-def clamp_bbox(box, page_size) -> tuple[float, float, float, float]:
-    page_width, page_height = page_size
-    x0, y0, x1, y1 = box
-    return (
-        max(0.0, x0),
-        max(0.0, y0),
-        min(page_width, x1),
-        min(page_height, y1),
-    )
-
-
-def pixel_search_bbox(box, page_size, pad_x: float, pad_y: float) -> tuple[float, float, float, float]:
-    return clamped_expanded_bbox(box, page_size, pad_x=pad_x, pad_y=pad_y)
 
 
 def dark_pixel_bbox_in_source_image(
-    source_image_path: Path | None,
-    search_box,
-    page_size,
-    *,
-    darkness_threshold: int = 245,
+    source_image_path: Path | None, search_box, page_size, *, darkness_threshold: int = 245,
 ) -> tuple[float, float, float, float] | None:
-    if source_image_path is None or not source_image_path.exists():
+    image = load_optional_source_grayscale(source_image_path, page_size)
+    if image is None:
         return None
-    page_width, page_height = page_size
-    if page_width <= 0 or page_height <= 0:
-        return None
-    try:
-        image = Image.open(source_image_path).convert("L")
-    except Exception:
-        return None
-    scale_x = image.width / page_width
-    scale_y = image.height / page_height
-    x0, y0, x1, y1 = search_box
-    px0 = max(0, int(math.floor(x0 * scale_x)))
-    py0 = max(0, int(math.floor(y0 * scale_y)))
-    px1 = min(image.width, int(math.ceil(x1 * scale_x)))
-    py1 = min(image.height, int(math.ceil(y1 * scale_y)))
-    if px1 <= px0 or py1 <= py0:
-        return None
-
-    crop = image.crop((px0, py0, px1, py1))
-    min_x = crop.width
-    min_y = crop.height
-    max_x = -1
-    max_y = -1
-    pixels = crop.load()
-    for y in range(crop.height):
-        for x in range(crop.width):
-            if pixels[x, y] >= darkness_threshold:
-                continue
-            min_x = min(min_x, x)
-            min_y = min(min_y, y)
-            max_x = max(max_x, x)
-            max_y = max(max_y, y)
-    if max_x < min_x or max_y < min_y:
-        return None
-    return clamp_bbox(
-        (
-            (px0 + min_x) / scale_x,
-            (py0 + min_y) / scale_y,
-            (px0 + max_x + 1) / scale_x,
-            (py0 + max_y + 1) / scale_y,
-        ),
-        page_size,
-    )
+    with image:
+        bounds = dark_pixel_bbox(image, search_box, page_size, darkness_threshold=darkness_threshold)
+    return clamp_bbox(bounds, page_size) if bounds is not None else None
 
 
 def visual_clip_bbox(
@@ -412,7 +299,7 @@ def visual_clip_bbox(
     base_bbox = clamped_expanded_bbox(region_bbox, page_size, pad_x=pad_x, pad_y=pad_y)
     if not use_pixel_bounds:
         return base_bbox
-    search_box = pixel_search_bbox(
+    search_box = clamped_expanded_bbox(
         base_bbox,
         page_size,
         pad_x=pixel_search_pad_x,
@@ -629,12 +516,6 @@ def cap_visual_bbox_around_large_prose(region_bbox, blocks, classes, visual_ids,
     return capped
 
 
-def same_heading_line(block, other) -> bool:
-    vertical = min(block["yMax"], other["yMax"]) - max(block["yMin"], other["yMin"])
-    min_height = max(1.0, min(block["yMax"] - block["yMin"], other["yMax"] - other["yMin"]))
-    return vertical / min_height >= 0.45 and other["xMin"] >= block["xMax"]
-
-
 def is_code_comment_marker_text(text: str) -> bool:
     normalized = normalize_text(text)
     return normalized in {"*", "/*", "/**", "*/"} or bool(re.fullmatch(r"/{2,3}", normalized))
@@ -645,21 +526,7 @@ def is_code_comment_delimiter_text(text: str) -> bool:
     return normalized in {"/*", "/**", "*/"} or bool(re.fullmatch(r"/{2,3}", normalized))
 
 
-def code_comment_marker_has_delimiter_context(marker, blocks) -> bool:
-    marker_box = block_bbox(marker)
-    marker_center_y = bbox_center(marker_box)[1]
-    for other in blocks:
-        if not is_code_comment_delimiter_text(other.get("text", "")):
-            continue
-        other_box = block_bbox(other)
-        if abs(other_box[0] - marker_box[0]) > CODE_COMMENT_MARKER_COLUMN_TOLERANCE_PT:
-            continue
-        if abs(bbox_center(other_box)[1] - marker_center_y) <= CODE_COMMENT_MARKER_CONTEXT_Y_PT:
-            return True
-    return False
-
-
-def code_comment_line_has_delimiter_context(candidate, blocks, search=None) -> bool:
+def code_comment_has_delimiter_context(candidate, blocks, search=None) -> bool:
     candidate_box = block_bbox(candidate)
     candidate_center_y = bbox_center(candidate_box)[1]
     for marker in blocks:
@@ -701,7 +568,7 @@ def has_code_comment_marker_to_left(candidate, blocks, search=None) -> bool:
             continue
         if search is not None and not bbox_contains_point(search, bbox_center(marker_box)):
             continue
-        if not code_comment_marker_has_delimiter_context(marker, blocks):
+        if not code_comment_has_delimiter_context(marker, blocks):
             continue
         return True
     return False
@@ -714,94 +581,9 @@ def is_code_comment_prose_block(candidate, blocks, search=None) -> bool:
         (wordy_comment_text and has_code_comment_marker_to_left(candidate, blocks, search))
         or (
             is_inline_code_comment_prose_text(text)
-            and code_comment_line_has_delimiter_context(candidate, blocks, search)
+            and code_comment_has_delimiter_context(candidate, blocks, search)
         )
     )
-
-
-def short_heading_text(text: str) -> str:
-    first_line = normalize_text(text).split("\n", 1)[0].strip()
-    if not first_line or len(first_line) > HEURISTIC_HEADING_MAX_CHARS:
-        return ""
-    if first_line.count(".") > 2 and not re.match(r"^\d+(?:\.\d+)*\.?\s+", first_line):
-        return ""
-    return first_line
-
-
-def starts_like_source_heading(text: str) -> bool:
-    return bool(re.match(r"[A-Z]", text.strip()))
-
-
-def heuristic_heading_from_block(block):
-    text = short_heading_text(block.get("text", ""))
-    if not text:
-        return None
-
-    if re.fullmatch(r"(?i)abstract|acknowledg(?:e)?ments?|references|bibliography", text):
-        return 1, text
-    if re.match(r"(?i)^appendix(?:\s|$)", text):
-        return 1, text
-
-    match = re.match(r"^(\d+(?:\.\d+)*)(?:\.)?\s+(.+)$", text)
-    if not match:
-        return None
-    title = match.group(2).strip()
-    if not title or not starts_like_source_heading(title) or title.endswith("."):
-        return None
-    if re.match(r"(?i)question:", title):
-        return None
-    return min(4, match.group(1).count(".") + 1), text
-
-
-def standalone_heading_number_text(text: str) -> str:
-    candidate = normalize_text(text).split("\n", 1)[0].strip()
-    if not re.fullmatch(r"\d+(?:\.\d+)*\.?", candidate):
-        return ""
-    number = candidate.rstrip(".")
-    parts = [int(part) for part in number.split(".") if part.isdigit()]
-    if not parts or parts[0] <= 0 or parts[0] > 30:
-        return ""
-    if any(part > 99 for part in parts[1:]):
-        return ""
-    return number
-
-
-def standalone_appendix_heading_marker_text(text: str) -> str:
-    candidate = normalize_text(text).split("\n", 1)[0].strip().rstrip(".")
-    if not re.fullmatch(r"[A-Z](?:\.\d+){0,3}", candidate):
-        return ""
-    return candidate
-
-
-def has_appendix_heading_title_to_right(block, blocks) -> bool:
-    if not standalone_appendix_heading_marker_text(block.get("text", "")):
-        return False
-    for other in blocks:
-        if other["id"] == block["id"]:
-            continue
-        if not same_heading_line(block, other):
-            continue
-        gap = other["xMin"] - block["xMax"]
-        if gap < 0 or gap > HEADING_NUMBER_TITLE_MAX_GAP_PT:
-            continue
-        title = short_heading_text(other.get("text", ""))
-        if title and starts_like_source_heading(title) and not title.endswith("."):
-            return True
-    return False
-
-
-def is_standalone_heading_pair_member(block, blocks) -> bool:
-    text = normalize_text(block.get("text", ""))
-    if standalone_heading_number_text(text) and any(
-        same_heading_line(block, other)
-        and 0 <= other["xMin"] - block["xMax"] <= HEADING_NUMBER_TITLE_MAX_GAP_PT
-        and short_heading_text(other.get("text", ""))
-        and starts_like_source_heading(short_heading_text(other.get("text", "")))
-        for other in blocks
-        if other["id"] != block["id"]
-    ):
-        return True
-    return has_standalone_heading_number_to_left(block, blocks)
 
 
 def source_is_short_continuation_fragment(block) -> bool:
@@ -915,25 +697,25 @@ def is_table_region_terminator(seed_box, candidate_box, text: str) -> bool:
     return is_prose_row_text(normalized) and (height >= 30.0 or sentence_count >= 1 or len(normalized) >= 80)
 
 
-def is_adjacent_visual_table_row_cell(seed_box, candidate_box, text: str) -> bool:
+def is_adjacent_visual_table_row_cell(seed_box, candidate_box, text: str, *, include_metric_columns=False) -> bool:
     normalized = normalize_text(text)
     if not normalized:
-        return False
-    if standalone_heading_number_text(normalized) or heuristic_heading_from_block({"text": normalized}):
-        return False
-    if is_prose_row_text(normalized):
         return False
     min_height = max(1.0, min(seed_box[3] - seed_box[1], candidate_box[3] - candidate_box[1]))
     if vertical_overlap(seed_box, candidate_box) < min_height * 0.45:
         return False
     horizontal_gap = max(0.0, max(seed_box[0], candidate_box[0]) - min(seed_box[2], candidate_box[2]))
-    if horizontal_gap > 130.0:
+    if horizontal_gap > 130.0 or candidate_box[2] - candidate_box[0] > 360.0:
         return False
-    if candidate_box[2] - candidate_box[0] > 360.0:
+    # Once a visual table owns a row, single-column metrics can belong to it
+    # even when a number alone resembles a heading or terminator.
+    if include_metric_columns and (is_numeric_metric_cell(normalized)
+                                   or is_multiline_numeric_table_column(normalized, metric_values=True)):
+        return True
+    if standalone_heading_number_text(normalized) or heuristic_heading_from_block({"text": normalized}):
         return False
-    if is_table_region_terminator(seed_box, candidate_box, normalized):
-        return False
-    return len(normalized) <= 520
+    return (len(normalized) <= 520 and not is_prose_row_text(normalized)
+            and not is_table_region_terminator(seed_box, candidate_box, normalized))
 
 
 def has_intervening_wide_prose_block(seed_box, candidate_box, blocks, excluded_ids: set[str]) -> bool:
@@ -970,48 +752,22 @@ def is_nearby_table_header_cell(region_box, candidate_box, text: str) -> bool:
     return horizontal_overlap(region_box, candidate_box) >= 8.0
 
 
-def table_cells_already_seen_above_caption(seed_box, blocks, consumed: set[str]) -> bool:
+def table_cells_above_caption(seed, blocks, consumed: set[str]) -> bool:
+    seed_box = block_bbox(seed)
     for other in blocks:
-        if other["id"] not in consumed:
+        if other["id"] == seed["id"]:
             continue
+        seen = other["id"] in consumed
         other_box = block_bbox(other)
-        if other_box[3] > seed_box[1] + 8.0 or other_box[3] < seed_box[1] - 140.0:
+        max_gap = 140.0 if seen else 180.0
+        if not seed_box[1] - max_gap <= other_box[3] <= seed_box[1] + 8.0:
             continue
         if horizontal_overlap(seed_box, other_box) <= 0:
             continue
         text = normalize_text(other.get("text", ""))
         if is_table_body_candidate(seed_box, other_box, text) or is_numeric_metric_cell(text):
             return True
-    return False
-
-
-def table_cells_present_above_caption(seed_box, blocks, consumed: set[str]) -> bool:
-    for other in blocks:
-        if other["id"] in consumed:
-            continue
-        other_box = block_bbox(other)
-        if other_box[3] > seed_box[1] + 8.0 or other_box[3] < seed_box[1] - 180.0:
-            continue
-        if horizontal_overlap(seed_box, other_box) <= 0:
-            continue
-        text = normalize_text(other.get("text", ""))
-        if not text:
-            continue
-        if (
-            is_table_body_candidate(seed_box, other_box, text)
-            or is_numeric_metric_cell(text)
-            or is_multiline_numeric_table_column(text)
-            or visual_label_like_text(other)
-        ):
-            return True
-    return False
-
-
-def has_standalone_heading_number_to_left(block, blocks) -> bool:
-    for other in blocks:
-        if other["id"] == block["id"] or not standalone_heading_number_text(other.get("text", "")):
-            continue
-        if same_heading_line(other, block) and 0 <= block["xMin"] - other["xMax"] <= HEADING_NUMBER_TITLE_MAX_GAP_PT:
+        if not seen and text and (is_multiline_numeric_table_column(text) or visual_label_like_text(other)):
             return True
     return False
 
@@ -1043,7 +799,7 @@ def merge_adjacent_code_visual_regions(regions: list[dict]) -> list[dict]:
 
 def visual_label_like_text(block) -> bool:
     text = normalize_text(block.get("text", ""))
-    if not text or is_visual_caption(text) or contains_visual_caption(text):
+    if not text or contains_visual_caption(text):
         return False
     if is_first_page_translatable_title_area_block(block):
         return False
@@ -1075,16 +831,11 @@ def visual_label_like_text(block) -> bool:
     return len(words) <= 8 and english_function_word_count(text) == 0 and len(text) <= 120
 
 
-def is_multiline_numeric_table_column(text: str) -> bool:
+def is_multiline_numeric_table_column(text: str, *, metric_values=False) -> bool:
     lines = [line.strip() for line in normalize_text(text).split("\n") if line.strip()]
-    if len(lines) < 2:
-        return False
-    numeric_lines = [
-        line
-        for line in lines
-        if re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:\s+[+-]?\d+(?:\.\d+)?){0,4}", line)
-    ]
-    return len(numeric_lines) == len(lines)
+    pattern = (r"[-+]?(?:\d+(?:,\d{3})*|\d*\.\d+)(?:%|[KMBkmb])?" if metric_values else
+               r"[+-]?\d+(?:\.\d+)?(?:\s+[+-]?\d+(?:\.\d+)?){0,4}")
+    return len(lines) >= 2 and all(re.fullmatch(pattern, line) for line in lines)
 
 
 def expand_visual_regions_with_upper_labels(blocks, regions: list[dict], *, max_gap: float = 100.0) -> list[dict]:
@@ -1127,7 +878,7 @@ def expand_visual_regions_with_upper_labels(blocks, regions: list[dict], *, max_
 
 def diagram_label_candidate_above_caption(block, caption_box) -> bool:
     text = normalize_text(block.get("text", ""))
-    if not text or is_page_number(text) or is_visual_caption(text) or contains_visual_caption(text):
+    if not text or is_page_number(text) or contains_visual_caption(text):
         return False
     if is_running_header_fragment(block):
         return False
@@ -1185,7 +936,7 @@ def diagram_regions_above_visual_captions(blocks, existing_regions: list[dict]) 
     regions = []
     for caption in sorted_blocks:
         caption_text = normalize_text(caption.get("text", ""))
-        if not (is_visual_caption(caption_text) or contains_visual_caption(caption_text)):
+        if not contains_visual_caption(caption_text):
             continue
         caption_box = block_bbox(caption)
         top_limit = max(0.0, caption_box[1] - 520.0)
@@ -1253,7 +1004,7 @@ def build_visual_regions(blocks) -> list[dict]:
             and not is_standalone_equation_label(text)
         ) and not is_body_enumeration_line(text) and (not short_source_fragment or is_numeric_metric_cell(text))
         explicit_image = explicit_image and not appendix_heading_marker
-        has_caption = is_visual_caption(text) or contains_visual_caption(text)
+        has_caption = contains_visual_caption(text)
         caption_seed = has_caption and not is_large_prose_block(block, text)
         row_cell_seed = is_numeric_metric_cell(text) or is_fragmented_narrow_table_cell(block)
         formula_like = is_formula_like(text)
@@ -1262,11 +1013,11 @@ def build_visual_regions(blocks) -> list[dict]:
             is_code_comment_delimiter_text(text)
             or (
                 is_code_comment_marker_text(text)
-                and code_comment_marker_has_delimiter_context(block, sorted_blocks)
+                and code_comment_has_delimiter_context(block, sorted_blocks)
             )
             or (
                 is_inline_code_comment_prose_text(text)
-                and code_comment_line_has_delimiter_context(block, sorted_blocks)
+                and code_comment_has_delimiter_context(block, sorted_blocks)
             )
         )
         code_seed = (
@@ -1290,16 +1041,8 @@ def build_visual_regions(blocks) -> list[dict]:
         seed_box = block_bbox(block)
         table_seed = is_table_caption(text) and caption_seed
         if table_seed:
-            table_cells_above_caption = table_cells_already_seen_above_caption(
-                seed_box,
-                sorted_blocks,
-                consumed,
-            ) or table_cells_present_above_caption(
-                seed_box,
-                sorted_blocks,
-                consumed | {block["id"]},
-            )
-            if table_cells_above_caption:
+            has_table_cells_above = table_cells_above_caption(block, sorted_blocks, consumed)
+            if has_table_cells_above:
                 search = (seed_box[0] - 260.0, seed_box[1] - 140.0, seed_box[2] + 260.0, seed_box[3] + 28.0)
             else:
                 search = (seed_box[0] - 260.0, seed_box[1] - 20.0, seed_box[2] + 260.0, seed_box[3] + 640.0)
@@ -1357,7 +1100,7 @@ def build_visual_regions(blocks) -> list[dict]:
                         if is_table_caption_continuation(seed_box, other_box, other_text):
                             group.append(other)
                             continue
-                        if table_cells_above_caption and is_large_prose_block(other, other_text):
+                        if has_table_cells_above and is_large_prose_block(other, other_text):
                             continue
                         if not is_table_body_candidate(seed_box, other_box, other_text):
                             continue
@@ -1365,8 +1108,7 @@ def build_visual_regions(blocks) -> list[dict]:
                     continue
                 short_fragment = len(other_text) <= 140
                 visual_text = (
-                    is_visual_caption(other_text)
-                    or contains_visual_caption(other_text)
+                    contains_visual_caption(other_text)
                     or (
                         is_formula_or_code_block(other_text)
                         and not is_standalone_equation_label(other_text)

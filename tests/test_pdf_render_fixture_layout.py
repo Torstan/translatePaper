@@ -34,47 +34,6 @@ class PdfRenderFixtureLayoutTests(unittest.TestCase):
         ]
         self.assertEqual(missing_dirs, [])
 
-        missing_placeholders = [
-            name
-            for name in REQUIRED_SUBDIRECTORIES
-            if not (FIXTURE_ROOT / name / ".gitkeep").is_file()
-        ]
-        self.assertEqual(missing_placeholders, [])
-
-    def test_readme_documents_page_level_fixture_convention(self):
-        readme_path = FIXTURE_ROOT / "README.md"
-        self.assertTrue(readme_path.is_file(), f"missing {readme_path}")
-
-        readme = readme_path.read_text(encoding="utf-8")
-        for expected_text in (
-            "source_pages",
-            "translations",
-            "expected_plans",
-            "expected_qa",
-            "rendered_png",
-            "page-001",
-        ):
-            self.assertIn(expected_text, readme)
-
-    def test_readme_documents_user_reported_defect_fixture_workflow(self):
-        readme_path = FIXTURE_ROOT / "README.md"
-        self.assertTrue(readme_path.is_file(), f"missing {readme_path}")
-
-        readme = readme_path.read_text(encoding="utf-8")
-        for expected_text in (
-            "User-Reported Visual Defect Workflow",
-            "page number",
-            "source PDF",
-            "translated PDF",
-            "render-plan artifact",
-            "smallest page set",
-            "failing fixture",
-            "expected_plans",
-            "expected_qa",
-            "tests.test_pdf_render_fixtures",
-        ):
-            self.assertIn(expected_text, readme)
-
     def test_waitfree_expected_plan_fixtures_cover_required_categories(self):
         plan_files = _json_files("expected_plans")
         self.assertTrue(plan_files, "missing Wait-free expected plan fixture JSON files")

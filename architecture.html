@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF translation pipeline · translatePaper</title>
+<style>
+:root { color-scheme:light dark; --bg:#f5f7fa; --ink:#182939; --line:#536d82; --link:#125883; --paper:#fff }
+@media(prefers-color-scheme:dark) { :root { --bg:#14212d; --ink:#e2edf5; --line:#9bb1c4; --link:#95d8ff; --paper:#1c3041 } }
+* { box-sizing:border-box }
+html { font-size:17px }
+body { background:var(--bg); color:var(--ink); font:1rem/1.55 "IBM Plex Sans","Helvetica Neue",sans-serif; margin:2rem auto; max-width:56rem; padding:0 1.5rem }
+h1,h2 { line-height:1.15; margin-bottom:.5rem }
+h1 { font-family:"IBM Plex Mono",monospace; font-size:2rem }
+h2 { font-size:1.35rem }
+p { max-width:72ch }
+a { color:var(--link); text-underline-offset:.18em }
+a:focus-visible { outline:3px solid var(--link) }
+figure { margin:1.25rem 0 }
+svg { width:100%; height:auto; background:var(--paper); border:1px solid var(--line) }
+svg rect { fill:var(--bg); stroke:var(--line) }
+svg a:hover rect, svg a:focus rect { stroke:var(--link); stroke-width:3 }
+svg text { fill:var(--ink); font:16px "IBM Plex Sans",sans-serif }
+svg .edge { stroke:var(--line); fill:none; stroke-width:1.7; marker-end:url(#tip) }
+svg .optional { stroke-dasharray:6 4 }
+svg .label { font-size:14px }
+figcaption { margin-top:.5rem; font-size:.9rem }
+section { border-top:1px solid var(--line); padding:.7rem 0 }
+.flow { font: .95rem/1.7 "IBM Plex Mono",monospace; color:var(--link); margin:.5rem 0 }
+</style>
+<main>
+<h1>PDF translation pipeline</h1>
+<p>Both command-line tools turn an English PDF into a Chinese PDF. Each document waits for source analysis, translation and checked rendering. Jobs with QA enabled also wait for their reports.</p>
+<figure>
+<svg viewBox="0 0 850 460" role="group" aria-label="Translation workflow. Select a linked stage for its implementation and failure conditions.">
+<defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7z" style="fill:var(--line)"/></marker></defs>
+<path class="edge" d="M216 62v37"/><text class="label" x="230" y="88">select source pages</text>
+<path class="edge" d="M216 150v43"/><text class="label" x="230" y="177">pass source IDs and roles</text>
+<path class="edge" d="M216 242v43"/><text class="label" x="230" y="268">pass final translations</text>
+<path class="edge" d="M216 334v54"/><text class="label" x="230" y="365">write checked pages</text>
+<path class="edge optional" d="M366 412h106"/><text class="label" x="380" y="402">if QA</text>
+<path class="edge" d="M366 124h106"/><text class="label" x="381" y="114">extract</text>
+<path class="edge optional" d="M366 217h106"/><text class="label" x="373" y="207">cache miss</text>
+<path class="edge" d="M366 309h106"/><text class="label" x="381" y="299">draw</text>
+<a href="#entry"><rect x="66" y="12" width="300" height="50"/><text x="82" y="43">Single PDF or directory CLI</text></a>
+<a href="#source"><rect x="66" y="100" width="300" height="50"/><text x="82" y="131">Source analysis and ownership</text></a>
+<a href="#translation"><rect x="66" y="193" width="300" height="50"/><text x="82" y="224">Translation batches and repairs</text></a>
+<a href="#drawing"><rect x="66" y="285" width="300" height="50"/><text x="82" y="316">Vector or raster plan validation</text></a>
+<rect x="66" y="388" width="300" height="50"/><text x="82" y="419">Translated PDF and plan artifacts</text>
+<text x="482" y="130">Poppler · PyMuPDF · conditional RapidOCR</text>
+<text x="482" y="223">Codex CLI · per-job response cache</text>
+<text x="482" y="315">PyMuPDF · source PNGs · Pillow</text>
+<a href="#qa"><rect x="478" y="388" width="303" height="50" stroke-dasharray="6 4"/><text x="492" y="419">QA reports and job summary</text></a>
+</svg>
+<figcaption>Solid arrows show required work. Dashed arrows show conditional work. A failed mandatory plan check prevents drawing the affected page.</figcaption>
+</figure>
+<section id="entry"><h2>Document entry points</h2>
+<div class="flow">PDF selection → DocumentOptions → translate_document → job result</div>
+<p>The directory CLI schedules document workers and writes a sorted batch summary. Both CLIs call the same document workflow. An empty page selection fails before translation. <a href="translate_pdf_parallel.py">Directory CLI</a> · <a href="translate_pdf_via_codex.py">Single-PDF CLI</a> · <a href="pipeline.py">Document workflow</a></p></section>
+<section id="source"><h2>Source analysis assigns roles before translation</h2>
+<div class="flow">PDF → page blocks and rows → visual regions → component owners</div>
+<p>Poppler extracts bounding boxes and renders source PNGs. PyMuPDF can recover bounding boxes when extraction fails. RapidOCR handles pages selected for OCR. The job directory holds extracted pages and their cache key. The classifier identifies margin lines, text roles and translatable content. Component records carry source IDs and bounds into batching and rendering. <a href="classify.py">Classification</a> · <a href="regions.py">Visual regions</a> · <a href="ownership.py">Ownership</a> · <a href="geometry.py">Rectangle operations</a></p></section>
+<section id="translation"><h2>Translation validates each response before caching it</h2>
+<div class="flow">Fixed batches → request-key lookup → Codex on miss → validated response → final text</div>
+<p>Page workers execute prepared batches. The batch runner checks IDs and text fields before saving validated responses. The document workflow repairs cross-page sentences and cleans text for rendering. Exhausted retries fail the job. <a href="translation_batch.py">Batch execution and cache</a> · <a href="pipeline.py">Finalization</a></p></section>
+<section id="drawing"><h2>Each renderer validates its own coordinates</h2>
+<div class="flow">Vector items → fit PDF-point boxes → validate ownership, coverage and text → draw</div>
+<div class="flow">Raster items → fit pixel boxes → validate bounds, fit and protection → compose page PNGs → PDF</div>
+<p>Plans preserve source and output page numbers. The coverage ledger derives from current items and source obligations. Original selectable text can overlay a native source image. Protected visual clips use the shared overlap rule. Invalid plans can be saved with their diagnostics. <a href="render_plan.py">Plan and ledger</a> · <a href="layout.py">Layout and fit</a> · <a href="render_pdf.py">PDF drawing</a> · <a href="DECISIONS.md">Validation decision</a></p></section>
+<section id="qa"><h2>Optional QA reads the actual rendering result</h2>
+<div class="flow">Actual plans and PDF → deterministic checks → vector visual QA → semantic QA → summary</div>
+<p>Vector visual QA checks the final geometry and source-image clips and can render the output PDF to PNG. Semantic QA sends selected translations to Codex for backtranslation. Reports record separate outcomes before the document workflow applies strict acceptance. The output PDF may already exist when QA fails. <a href="qa_visual.py">Visual QA</a> · <a href="qa_semantic.py">Semantic QA</a> · <a href="README.md#qa-artifacts">Artifacts and options</a></p></section>
+</main>
+</html>

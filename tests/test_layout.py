@@ -1,3 +1,6 @@
+import copy
+from collections import Counter
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -6,6 +9,7 @@ import ownership
 import render_pdf
 import render_plan
 import pipeline as pdf
+from tests.pdf_render_fixture_runner import assert_render_plan_fixture, iter_render_plan_fixtures
 
 
 class FakeFitz:
@@ -19,17 +23,13 @@ class LayoutExtractionModuleTests(unittest.TestCase):
         self.assertEqual(layout.text_style("missing").font_size, layout.BODY_FONT_SIZE)
 
     def test_spacing_compacts_to_available_height(self):
-        style = layout.TextStyle(
-            font_size=10.0,
-            line_height_factor=1.2,
-            paragraph_spacing=3.0,
-            min_line_height_factor=1.0,
-            min_paragraph_spacing=0.0,
-        )
         lines = [["第一段"], [], ["第二段"]]
-
         self.assertEqual(layout.text_height_for_lines(lines, 10.0, 1.0, 0.0), 30.0)
-        self.assertEqual(layout.fitted_text_spacing(lines, 10.0, 31.0, style), (1.0, 0.0))
+        for line_factor, paragraph_spacing in ((1.2, 3.0), (1.0, 5.0)):
+            with self.subTest(line_factor=line_factor, paragraph_spacing=paragraph_spacing):
+                style = layout.TextStyle(10.0, line_factor, paragraph_spacing,
+                                         min_line_height_factor=1.0, min_paragraph_spacing=0.0)
+                self.assertEqual(layout.fitted_text_spacing(lines, 10.0, 31.0, style), (1.0, 0.0))
 
     def test_text_item_fit_metrics_uses_shared_text_box_fit_plan(self):
         fitz = FakeFitz()
@@ -396,6 +396,92 @@ class LayoutExtractionModuleTests(unittest.TestCase):
         self.assertEqual(body.kind, "translated_text")
         self.assertLess(body.bbox[1], before[("p003b0002",)][1])
         self.assertLessEqual(body.bbox[3], visual.bbox[1] - layout.TEXT_PROTECTED_GAP_PT)
+
+
+def visible_text(plan):
+    return Counter(char for item in plan.items if item.kind == "translated_text"
+                   for char in item.text if not char.isspace())
+
+
+class LayoutStageTests(unittest.TestCase):
+    def test_compaction_does_not_create_new_continuation_relationships(self):
+        items = [
+            render_plan.RenderItem("translated_text", ["a"], (20, 20, 180, 40),
+                                   text="(1) 首先读取文件。", style_name="body", font_size=layout.BODY_FONT_SIZE),
+            render_plan.RenderItem("translated_text", ["b"], (20, 150, 180, 210),
+                                   text="独立的说明。\n(2) 然后处理数据。", style_name="body", font_size=layout.BODY_FONT_SIZE),
+        ]
+        plan = render_plan.PageRenderPlan(2, items=items, page_size=(220, 300), coverage=[
+            render_plan.CoverageSource(key, "body") for key in ("a", "b")])
+        blocks = [{"id": item.source_ids[0], "page": 2,
+                   "text": "This is a complete independent paragraph explaining the algorithm.",
+                   **dict(zip(("xMin", "yMin", "xMax", "yMax"), item.bbox))} for item in items]
+        pdf.arrange_page_render_items(plan, blocks, plan.page_size, [])
+        self.assertEqual([(i.source_ids, i.text) for i in plan.items], [
+            (["a"], "(1) 首先读取文件。"), (["b"], "独立的说明。\n(2) 然后处理数据。")])
+        self.assertEqual(render_plan.validate_plan_text_overlaps(plan), [])
+        self.assertEqual(layout.validate_plan_text_fit(plan), [])
+
+    def test_numbered_continuation_move_keeps_both_source_attributions(self):
+        first = render_plan.RenderItem("translated_text", ["a"], (20, 20, 180, 60),
+                                       text="(1) 首先读取", style_name="body", font_size=9.2)
+        second = render_plan.RenderItem("translated_text", ["b"], (20, 65, 180, 115),
+                                        text="全部文件。\n(2) 然后处理数据。", style_name="body", font_size=9.2)
+        plan = render_plan.PageRenderPlan(1, items=[first, second], coverage=[
+            render_plan.CoverageSource(key, "body") for key in ("a", "b")])
+        pdf.move_leading_enum_continuations_to_previous_items(plan)
+        self.assertEqual(first.text, "(1) 首先读取全部文件。")
+        self.assertEqual(second.text, "(2) 然后处理数据。")
+        self.assertEqual(first.source_ids, ["a", "b"])
+        self.assertEqual(second.source_ids, ["b"])
+
+    def test_arrangement_preserves_text_and_coverage_across_columns_and_visual_barrier(self):
+        plan = render_plan.PageRenderPlan(page_num=2, page_size=(420, 300))
+        blocks = []
+        for index, (box, text) in enumerate([
+            ((20, 30, 180, 75), "左栏前段。"),
+            ((230, 30, 390, 75), "右栏前段。"),
+            ((20, 140, 180, 185), "左栏后段。"),
+            ((230, 140, 390, 185), "右栏后段。"),
+        ], 1):
+            block_id = f"p002b{index:04d}"
+            blocks.append({"id": block_id, "page": 2,
+                           "text": "This is a complete source paragraph for the layout preservation test.",
+                           "xMin": box[0], "yMin": box[1], "xMax": box[2], "yMax": box[3]})
+            plan.items.append(render_plan.RenderItem("translated_text", [block_id], box, text=text,
+                                                  font_size=layout.BODY_FONT_SIZE, style_name="body"))
+            plan.coverage.append(render_plan.CoverageSource(block_id, "body"))
+        protected = (10, 95, 400, 120)
+        plan.items.append(render_plan.RenderItem("original_image_clip", [], protected))
+        before = visible_text(plan)
+        pdf.arrange_page_render_items(plan, blocks, plan.page_size, [])
+        pdf.normalize_vector_text_layout(plan, plan.page_size)
+        self.assertEqual(visible_text(plan), before)
+        self.assertEqual(render_plan.validate_plan_coverage(2, blocks, plan), [])
+        self.assertEqual(render_plan.validate_plan_layout(plan, plan.page_size), [])
+        self.assertEqual(layout.validate_plan_text_fit(plan), [])
+        by_id = {source_id: item for item in plan.items for source_id in item.source_ids}
+        self.assertEqual(set(by_id), {block["id"] for block in blocks})
+        self.assertLess(by_id["p002b0001"].bbox[2], by_id["p002b0002"].bbox[0])
+        self.assertLessEqual(by_id["p002b0001"].bbox[3], protected[1])
+        self.assertGreaterEqual(by_id["p002b0003"].bbox[1], protected[3])
+
+    def test_font_fit_stage_preserves_content_and_is_stable_on_committed_fixtures(self):
+        root = Path(__file__).parent / "fixtures" / "pdf_render"
+        for document in ("wait-free", "bert"):
+            for fixture in iter_render_plan_fixtures(root, document):
+                with self.subTest(document=document, page=fixture.page_num):
+                    assert_render_plan_fixture(fixture)
+                    plan = fixture.plan
+                    original_text = visible_text(plan)
+                    original_coverage = copy.deepcopy(plan.ledger)
+                    pdf.normalize_vector_text_layout(plan, plan.page_size)
+                    once = render_plan.render_plan_json_dumps(plan)
+                    pdf.normalize_vector_text_layout(plan, plan.page_size)
+                    self.assertEqual(render_plan.render_plan_json_dumps(plan), once)
+                    self.assertEqual(visible_text(plan), original_text)
+                    self.assertEqual([e.block_id for e in plan.ledger], [e.block_id for e in original_coverage])
+                    self.assertEqual(render_plan.validate_plan_coverage(fixture.page_num, fixture.blocks, plan), [])
 
 
 if __name__ == "__main__":

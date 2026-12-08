@@ -1,7 +1,11 @@
 import math
 import re
 
+from geometry import bbox_center, block_bbox
 
+
+HEURISTIC_HEADING_MAX_CHARS = 120
+HEADING_NUMBER_TITLE_MAX_GAP_PT = 90.0
 NORMAL_TRANSLATED_CLASSES = {"body", "heading", "subheading", "title"}
 ENGLISH_FUNCTION_WORDS = {
     "a",
@@ -75,26 +79,10 @@ def is_page_number(text: str) -> bool:
     return bool(re.fullmatch(r"[·•]?\s*\d{1,3}\s*[·•.]?", text.strip()))
 
 
-def is_decorated_ocr_page_number_text(text: str) -> bool:
+def is_decorated_ocr_page_number_text(text: str, *, allow_cjk_noise: bool = False) -> bool:
     compact = re.sub(r"\s+", "", normalize_text(text))
     if not compact or len(compact) > 7:
         return False
-    if not re.fullmatch(r"\D{0,3}\d{1,3}\D{0,3}", compact):
-        return False
-    if re.search(r"[A-Za-z\u4e00-\u9fff()\[\]{}]", compact):
-        return False
-    if not re.search(r"[·•.]", compact):
-        return False
-    noise = re.sub(r"[\d·•.]", "", compact)
-    return len(noise) <= 2
-
-
-def is_noisy_ocr_page_number_text(text: str) -> bool:
-    compact = re.sub(r"\s+", "", normalize_text(text))
-    if not compact or len(compact) > 7:
-        return False
-    if is_decorated_ocr_page_number_text(compact):
-        return True
     if not re.fullmatch(r"\D{0,3}\d{1,3}\D{0,3}", compact):
         return False
     if re.search(r"[A-Za-z()\[\]{}]", compact):
@@ -102,11 +90,15 @@ def is_noisy_ocr_page_number_text(text: str) -> bool:
     if not re.search(r"[·•.]", compact):
         return False
     noise = re.sub(r"[\d·•.]", "", compact)
-    return 0 < len(noise) <= 1
+    if cjk_char_count(noise):
+        return allow_cjk_noise and len(noise) == 1
+    return len(noise) <= 2
 
 
 def is_decorated_ocr_page_number_block(block) -> bool:
-    return (block["yMin"] < 70.0 or block["yMin"] > 560.0) and is_noisy_ocr_page_number_text(block.get("text", ""))
+    return (block["yMin"] < 70.0 or block["yMin"] > 560.0) and is_decorated_ocr_page_number_text(
+        block.get("text", ""), allow_cjk_noise=True
+    )
 
 
 def is_trivial_keep(text: str) -> bool:
@@ -506,25 +498,15 @@ def reference_signature(text: str) -> dict[str, str | bool | None]:
             signature["date"] = year_match.group("date")
             before_year = flat[: year_match.start()].strip(" ,;.")
             after_year = flat[year_match.end() :].strip(" ,;.")
-            if len(flat) <= 240 and not is_prose_row_text(flat) and reference_venue_span(after_year) is not None:
-                signature["title"] = before_year or None
-                parsed = parse_reference_segment(after_year)
-                for key in ("venue", "pages", "locator", "volume_issue"):
-                    if parsed[key] is not None:
-                        signature[key] = parsed[key]
-            elif len(flat) <= 240 and not is_prose_row_text(flat) and reference_venue_span(before_year) is not None:
-                parsed = parse_reference_segment(before_year)
-                signature.update(parsed)
-            else:
-                if after_year and len(flat) <= 240 and not is_prose_row_text(flat):
+            if len(flat) <= 240 and not is_prose_row_text(flat):
+                if after_year and (reference_venue_span(after_year) is not None
+                                   or reference_venue_span(before_year) is None):
                     signature["title"] = before_year or None
                     parsed = parse_reference_segment(after_year)
                     for key in ("venue", "pages", "locator", "volume_issue"):
-                        if parsed[key] is not None:
-                            signature[key] = parsed[key]
-                elif len(flat) <= 240 and not is_prose_row_text(flat):
-                    parsed = parse_reference_segment(before_year)
-                    signature.update(parsed)
+                        signature[key] = parsed[key]
+                else:
+                    signature.update(parse_reference_segment(before_year))
         else:
             parsed = parse_reference_segment(flat)
             signature.update(parsed)
@@ -556,11 +538,6 @@ def reference_signature(text: str) -> dict[str, str | bool | None]:
             signature["marker"]
             and signature["authors"]
             and signature["title"]
-        )
-        or (
-            signature["title"]
-            and signature["venue"]
-            and (signature["pages"] or signature["locator"])
         )
     )
     if reference_like and not (signature["marker"] or signature["authors"] or signature["date"]):
@@ -614,12 +591,8 @@ def is_decorative_update_marker(text: str) -> bool:
     return re.sub(r"\s+", "", normalize_text(text).lower()) == "checkforupdates"
 
 
-def journal_footer_match_key(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", normalize_text(text).lower())
-
-
 def is_journal_footer_text(text: str) -> bool:
-    key = journal_footer_match_key(text)
+    key = compact_alpha_text(text)
     if not key:
         return False
     has_acm = "acm" in key
@@ -672,8 +645,6 @@ def is_publication_header_fragment(block) -> bool:
         return True
     if re.match(r"(?i)^journal\s+of\b", text) or re.match(r"(?i)^proceedings\s+of\b", text):
         return True
-    if re.match(r"(?i)^journal\s+of\s+l\s*a\s*tex\s+class\s+files\b", text):
-        return True
     if any(marker in lower for marker in ("journal of", "transactions on", "proceedings of", "vol.", "issn")):
         return bool(re.search(r"\b20\d{2}\b|\bvol\.|\bno\.", lower))
     return False
@@ -692,8 +663,7 @@ def is_conference_footer_fragment(block) -> bool:
 def is_running_header_text(text: str) -> bool:
     return bool(
         is_page_number(text)
-        or is_decorated_ocr_page_number_text(text)
-        or is_noisy_ocr_page_number_text(text)
+        or is_decorated_ocr_page_number_text(text, allow_cjk_noise=True)
         or re.fullmatch(r"[A-Z][A-Za-z-]+(?:\s+[A-Z][A-Za-z-]+){0,3}", text)
     )
 
@@ -787,7 +757,7 @@ def reference_block_ids(blocks) -> set[str]:
     return ids
 
 
-def horizontal_overlap(a, b) -> float:
+def _block_horizontal_overlap_ratio(a, b) -> float:
     left = max(a["xMin"], b["xMin"])
     right = min(a["xMax"], b["xMax"])
     if right <= left:
@@ -799,7 +769,7 @@ def horizontal_overlap(a, b) -> float:
 
 
 def same_reference_column(block, seed) -> bool:
-    return horizontal_overlap(block, seed) >= 0.35 or abs(block["xMin"] - seed["xMin"]) <= 36.0
+    return _block_horizontal_overlap_ratio(block, seed) >= 0.35 or abs(block["xMin"] - seed["xMin"]) <= 36.0
 
 
 def block_looks_like_reference_continuation(block) -> bool:
@@ -865,11 +835,164 @@ def apply_reference_continuation(blocks, classes: dict[str, str], in_reference_s
     return classes, False, force_reference_page
 
 
-def first_reference_y(blocks) -> float | None:
-    ids = reference_block_ids(blocks)
-    if not ids:
+def same_heading_line(block, other) -> bool:
+    vertical = min(block["yMax"], other["yMax"]) - max(block["yMin"], other["yMin"])
+    min_height = max(1.0, min(block["yMax"] - block["yMin"], other["yMax"] - other["yMin"]))
+    return vertical / min_height >= 0.45 and other["xMin"] >= block["xMax"]
+
+
+def short_heading_text(text: str) -> str:
+    first_line = normalize_text(text).split("\n", 1)[0].strip()
+    if not first_line or len(first_line) > HEURISTIC_HEADING_MAX_CHARS:
+        return ""
+    if first_line.count(".") > 2 and not re.match(r"^\d+(?:\.\d+)*\.?\s+", first_line):
+        return ""
+    return first_line
+
+
+def starts_like_source_heading(text: str) -> bool:
+    return bool(re.match(r"[A-Z]", text.strip()))
+
+
+def heuristic_heading_from_block(block):
+    text = short_heading_text(block.get("text", ""))
+    if not text:
         return None
-    return min(block["yMin"] for block in blocks if block["id"] in ids)
+
+    if re.fullmatch(r"(?i)abstract|acknowledg(?:e)?ments?|references|bibliography", text):
+        return 1, text
+    if re.match(r"(?i)^appendix(?:\s|$)", text):
+        return 1, text
+
+    match = re.match(r"^(\d+(?:\.\d+)*)(?:\.)?\s+(.+)$", text)
+    if not match:
+        return None
+    title = match.group(2).strip()
+    if not title or not starts_like_source_heading(title) or title.endswith("."):
+        return None
+    if re.match(r"(?i)question:", title):
+        return None
+    return min(4, match.group(1).count(".") + 1), text
+
+
+STANDALONE_HEADING_NUMBER_RE = re.compile(r"\d+(?:\.\d+)*\.?")
+
+
+def standalone_heading_number_text(text: str) -> str:
+    candidate = normalize_text(text).split("\n", 1)[0].strip()
+    if not STANDALONE_HEADING_NUMBER_RE.fullmatch(candidate):
+        return ""
+    number = candidate.rstrip(".")
+    parts = [int(part) for part in number.split(".") if part.isdigit()]
+    if not parts or parts[0] <= 0 or parts[0] > 30:
+        return ""
+    if any(part > 99 for part in parts[1:]):
+        return ""
+    return number
+
+
+def standalone_appendix_heading_marker_text(text: str) -> str:
+    candidate = normalize_text(text).split("\n", 1)[0].strip().rstrip(".")
+    if not re.fullmatch(r"[A-Z](?:\.\d+){0,3}", candidate):
+        return ""
+    return candidate
+
+
+def has_appendix_heading_title_to_right(block, blocks) -> bool:
+    if not standalone_appendix_heading_marker_text(block.get("text", "")):
+        return False
+    for other in blocks:
+        if other["id"] == block["id"]:
+            continue
+        if not same_heading_line(block, other):
+            continue
+        gap = other["xMin"] - block["xMax"]
+        if gap < 0 or gap > HEADING_NUMBER_TITLE_MAX_GAP_PT:
+            continue
+        title = short_heading_text(other.get("text", ""))
+        if title and starts_like_source_heading(title) and not title.endswith("."):
+            return True
+    return False
+
+
+def has_standalone_heading_number_to_left(block, blocks) -> bool:
+    for other in blocks:
+        if other["id"] == block["id"] or not standalone_heading_number_text(other.get("text", "")):
+            continue
+        if same_heading_line(other, block) and 0 <= block["xMin"] - other["xMax"] <= HEADING_NUMBER_TITLE_MAX_GAP_PT:
+            return True
+    return False
+
+
+def is_standalone_heading_pair_member(block, blocks) -> bool:
+    text = normalize_text(block.get("text", ""))
+    if standalone_heading_number_text(text) and any(
+        same_heading_line(block, other)
+        and 0 <= other["xMin"] - block["xMax"] <= HEADING_NUMBER_TITLE_MAX_GAP_PT
+        and short_heading_text(other.get("text", ""))
+        and starts_like_source_heading(short_heading_text(other.get("text", "")))
+        for other in blocks
+        if other["id"] != block["id"]
+    ):
+        return True
+    return has_standalone_heading_number_to_left(block, blocks)
+
+
+def standalone_heading_title_candidate(block) -> bool:
+    title = short_heading_text(block.get("text", ""))
+    if not title or title.endswith("."):
+        return False
+    if is_reference_heading(title) or contains_visual_caption(title):
+        return False
+    if re.match(r"(?i)question:", title):
+        return False
+    return starts_like_source_heading(title)
+
+
+def standalone_heading_number_pairs(blocks, classes: dict[str, str] | None = None):
+    pairs = []
+    used_ids = set()
+    sorted_blocks = sorted(
+        blocks,
+        key=lambda item: (item.get("block_index", 0), item["yMin"], item["xMin"]),
+    )
+    for block in sorted_blocks:
+        if block["id"] in used_ids or should_preserve_as_image(block):
+            continue
+        number_text = standalone_heading_number_text(block.get("text", ""))
+        if not number_text:
+            continue
+        candidates = []
+        for other in sorted_blocks:
+            if other["id"] == block["id"] or other["id"] in used_ids:
+                continue
+            if should_preserve_as_image(other):
+                continue
+            if classes and classes.get(other["id"]) in {
+                "page_number",
+                "header_footer",
+                "journal_footer",
+                "reference",
+                "figure_region",
+                "formula_region",
+            }:
+                continue
+            if not same_heading_line(block, other):
+                continue
+            gap = other["xMin"] - block["xMax"]
+            if gap < 0 or gap > HEADING_NUMBER_TITLE_MAX_GAP_PT:
+                continue
+            if not standalone_heading_title_candidate(other):
+                continue
+            center_delta = abs(bbox_center(block_bbox(block))[1] - bbox_center(block_bbox(other))[1])
+            candidates.append((gap, center_delta, other.get("block_index", 0), other))
+        if not candidates:
+            continue
+        _gap, _center_delta, _block_index, title_block = min(candidates, key=lambda item: item[:3])
+        pairs.append((block, title_block, number_text))
+        used_ids.add(block["id"])
+        used_ids.add(title_block["id"])
+    return pairs
 
 
 def is_heading_text(text: str) -> bool:
@@ -1024,6 +1147,21 @@ def is_formula_or_code_block(text: str) -> bool:
     return symbol_count >= 3 and latin_count <= max(30, len(normalized) * 0.8)
 
 
+# Rows may join several OCR fragments. Keep their extra operation markers
+# separate from the markers used to identify individual code listing lines.
+PSEUDOCODE_COMPACT_MARKERS = (
+    ":=", "returns(", "return(", "decide(", "universal(", "endif", "endfor",
+    "enddecide", "foreachprocess", "mine:", "inv:",
+)
+_PSEUDOCODE_LINE_MARKERS = PSEUDOCODE_COMPACT_MARKERS + (
+    "create(", "endwhile", "new:", "before:", "after:",
+)
+_PSEUDOCODE_ROW_MARKERS = PSEUDOCODE_COMPACT_MARKERS + (
+    "swap(", "deq(", "enq(", "peek(", "forqin", "thenreturn", "elsereturn",
+    "new:create", "before:create", "after:null", "seq:",
+)
+
+
 def is_code_like_line(line: str) -> bool:
     line = line.strip()
     if not line:
@@ -1045,27 +1183,7 @@ def is_code_like_line(line: str) -> bool:
         return True
     if line.endswith((",", ";", "\\")) and re.search(r"[()<>*_:]", line):
         return True
-    if any(
-        marker in compact
-        for marker in (
-            ":=",
-            "returns(",
-            "return(",
-            "create(",
-            "endif",
-            "endfor",
-            "endwhile",
-            "enddecide",
-            "universal(",
-            "decide(",
-            "foreachprocess",
-            "mine:",
-            "inv:",
-            "new:",
-            "before:",
-            "after:",
-        )
-    ):
+    if any(marker in compact for marker in _PSEUDOCODE_LINE_MARKERS):
         return True
     if line.startswith("//"):
         return True
@@ -1149,34 +1267,7 @@ def is_code_row_text(text: str) -> bool:
         return True
     compact = re.sub(r"\s+", "", normalized.lower())
     return (
-        any(
-            marker in compact
-            for marker in (
-                ":=",
-                "returns(",
-                "return(",
-                "decide(",
-                "universal(",
-                "compare&swap(",
-                "swap(",
-                "deq(",
-                "enq(",
-                "peek(",
-                "endif",
-                "endfor",
-                "enddecide",
-                "foreachprocess",
-                "forqin",
-                "thenreturn",
-                "elsereturn",
-                "mine:",
-                "inv:",
-                "new:create",
-                "before:create",
-                "after:null",
-                "seq:",
-            )
-        )
+        any(marker in compact for marker in _PSEUDOCODE_ROW_MARKERS)
         or bool(re.match(r"^(if|then|else|while|return|end)\b", normalized.lower()))
         or bool(re.match(r"^for\b.+\bdo\b", normalized.lower()))
         or bool(re.match(r"^end\s+for\b", normalized.lower()))
@@ -1208,8 +1299,7 @@ def is_prose_row_text(text: str) -> bool:
 def is_visual_row_text(text: str) -> bool:
     normalized = normalize_text(text)
     return (
-        is_visual_caption(normalized)
-        or contains_visual_caption(normalized)
+        contains_visual_caption(normalized)
         or is_formula_or_code_block(normalized)
         or is_numeric_metric_cell(normalized)
         or is_code_row_text(normalized)
@@ -1226,10 +1316,8 @@ def is_non_prose_identifier_text(text: str) -> bool:
     normalized = normalize_text(text)
     if not normalized:
         return True
-    if re.fullmatch(r"https?://\S+", normalized, flags=re.I):
-        return True
     tokens = normalized.split()
-    if tokens and all(re.fullmatch(r"https?://\S+", token, flags=re.I) for token in tokens):
+    if all(re.fullmatch(r"https?://\S+", token, flags=re.I) for token in tokens):
         return True
     if normalized.startswith(("©", "Copyright ")) or "all rights reserved" in normalized.lower():
         return True

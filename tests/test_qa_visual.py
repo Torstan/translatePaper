@@ -11,7 +11,27 @@ import qa_visual
 import layout
 import ownership
 import render_plan
-from tests.pdf_render_fixture_runner import qa_plan_fixture
+from render_plan import CoverageSource, PageRenderPlan, RenderItem
+
+
+def save_source_image(path, *dark_rectangles):
+    with Image.new("RGB", (100, 100), "white") as image:
+        draw = ImageDraw.Draw(image)
+        for rect in dark_rectangles:
+            draw.rectangle(rect, fill="black")
+        image.save(path)
+
+
+def body_flow_plan(second_top=90):
+    items = [
+        RenderItem("translated_text", ["p018b0001"], (10, 10, 80, 30),
+                   text="正文一", style_name="body", font_size=9.2),
+        RenderItem("translated_text", ["p018b0002"], (10, second_top, 80, second_top + 20),
+                   text="正文二", style_name="body", font_size=9.2),
+    ]
+    return PageRenderPlan(18, items=items, page_size=(100, 140), coverage=[
+        CoverageSource("p018b0001", "body"), CoverageSource("p018b0002", "body"),
+    ])
 
 
 class VisualQaImageTests(unittest.TestCase):
@@ -100,10 +120,7 @@ class VisualQaImageTests(unittest.TestCase):
     def test_dark_pixel_analysis_counts_pixels_inside_pdf_bbox(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             image_path = Path(tmp_dir) / "page-001.png"
-            image = Image.new("RGB", (100, 100), "white")
-            draw = ImageDraw.Draw(image)
-            draw.rectangle((10, 10, 19, 19), fill="black")
-            image.save(image_path)
+            save_source_image(image_path, (10, 10, 19, 19))
 
             analysis = qa_visual.analyze_dark_pixels(
                 image_path,
@@ -118,7 +135,7 @@ class VisualQaImageTests(unittest.TestCase):
     def test_dark_pixel_analysis_reports_blank_empty_bbox(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             image_path = Path(tmp_dir) / "page-001.png"
-            Image.new("RGB", (100, 100), "white").save(image_path)
+            save_source_image(image_path)
 
             analysis = qa_visual.analyze_dark_pixels(
                 image_path,
@@ -130,23 +147,16 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertTrue(analysis.is_blank)
 
     def test_blank_image_clip_detection_reports_empty_source_clip_bbox(self):
-        plan = {
-            "page_num": 5,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p005b0004"],
-                    "bbox": [10, 10, 30, 30],
-                    "fallback_reason": "visual_region",
-                }
-            ],
-        }
+        plan = PageRenderPlan(5, items=[
+            RenderItem("original_image_clip", ["p005b0004"], (10, 10, 30, 30),
+                       fallback_reason="visual_region"),
+        ])
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-005.png"
-            Image.new("RGB", (100, 100), "white").save(source_png)
+            save_source_image(source_png)
 
             issues = qa_visual.detect_blank_image_clips(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
@@ -162,26 +172,16 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertIn("blank source image clip", issues[0].message)
 
     def test_blank_image_clip_detection_allows_non_empty_source_clip_bbox(self):
-        plan = {
-            "page_num": 5,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p005b0004"],
-                    "bbox": [10, 10, 30, 30],
-                    "fallback_reason": "visual_region",
-                }
-            ],
-        }
+        plan = PageRenderPlan(5, items=[
+            RenderItem("original_image_clip", ["p005b0004"], (10, 10, 30, 30),
+                       fallback_reason="visual_region"),
+        ])
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-005.png"
-            image = Image.new("RGB", (100, 100), "white")
-            draw = ImageDraw.Draw(image)
-            draw.rectangle((12, 12, 16, 16), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (12, 12, 16, 16))
 
             issues = qa_visual.detect_blank_image_clips(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
@@ -189,25 +189,12 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues, [])
 
     def test_geometry_checks_report_text_over_protected_region(self):
-        plan = {
-            "page_num": 9,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p009b0001"],
-                    "bbox": [10, 10, 80, 50],
-                    "text": "正文",
-                },
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p009b0002"],
-                    "bbox": [20, 18, 90, 55],
-                },
-            ],
-            "protected_regions": [{"bbox": [20, 18, 90, 55]}],
-        }
+        plan = PageRenderPlan(9, items=[
+            RenderItem("translated_text", ["p009b0001"], (10, 10, 80, 50), text="正文"),
+            RenderItem("original_image_clip", ["p009b0002"], (20, 18, 90, 55)),
+        ])
 
-        issues = qa_visual.detect_geometry_issues(qa_plan_fixture(plan), page_size=(100, 100))
+        issues = qa_visual.detect_geometry_issues(plan, page_size=(100, 100))
 
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].category, "text_protected_overlap")
@@ -216,71 +203,43 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues[0].source_ids, ["p009b0001"])
         self.assertEqual(issues[0].render_kind, "translated_text")
 
-    def test_geometry_checks_use_serialized_protected_regions_without_clip_item(self):
-        plan = {
-            "page_num": 9,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p009b0001"],
-                    "bbox": [10, 10, 80, 50],
-                    "text": "正文",
-                }
-            ],
-            "protected_regions": [{"bbox": [20, 18, 90, 55]}],
-        }
+        plan.items[0].bbox = (10, 60, 80, 80)
+        self.assertEqual(qa_visual.detect_geometry_issues(plan, (100, 100)), [])
 
-        issues = qa_visual.detect_geometry_issues(qa_plan_fixture(plan), page_size=(100, 100))
+    def test_geometry_checks_protect_clip_without_source_id(self):
+        plan = PageRenderPlan(9, items=[
+            RenderItem("translated_text", ["p009b0001"], (10, 10, 80, 50), text="正文"),
+            RenderItem("original_image_clip", [], (20, 18, 90, 55)),
+        ])
+
+        issues = qa_visual.detect_geometry_issues(plan, page_size=(100, 100))
 
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].category, "text_protected_overlap")
 
     def test_geometry_checks_report_text_text_overlap(self):
-        plan = {
-            "page_num": 10,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p010b0001"],
-                    "bbox": [10, 10, 70, 50],
-                    "text": "第一段",
-                },
-                {
-                    "kind": "original_selectable_text",
-                    "source_ids": ["p010b0002"],
-                    "bbox": [20, 16, 80, 55],
-                    "text": "第二段",
-                },
-            ],
-        }
+        plan = PageRenderPlan(10, items=[
+            RenderItem("translated_text", ["p010b0001"], (10, 10, 70, 50), text="第一段"),
+            RenderItem("original_selectable_text", ["p010b0002"], (20, 16, 80, 55), text="第二段"),
+        ])
 
-        issues = qa_visual.detect_geometry_issues(qa_plan_fixture(plan), page_size=(100, 100))
+        issues = qa_visual.detect_geometry_issues(plan, page_size=(100, 100))
 
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].category, "text_overlap")
         self.assertEqual(issues[0].source_ids, ["p010b0001", "p010b0002"])
         self.assertEqual(issues[0].render_kind, "text")
 
-    def test_geometry_checks_reject_overlap_for_same_source_text_fragments(self):
-        plan = {
-            "page_num": 10,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p010b0001"],
-                    "bbox": [10, 10, 70, 50],
-                    "text": "第一段",
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p010b0001"],
-                    "bbox": [20, 16, 80, 55],
-                    "text": "同源拆分",
-                },
-            ],
-        }
+        plan.items[1].bbox = (10, 60, 70, 80)
+        self.assertEqual(qa_visual.detect_geometry_issues(plan, (100, 100)), [])
 
-        issues = qa_visual.detect_geometry_issues(qa_plan_fixture(plan), page_size=(100, 100))
+    def test_geometry_checks_reject_overlap_for_same_source_text_fragments(self):
+        plan = PageRenderPlan(10, items=[
+            RenderItem("translated_text", ["p010b0001"], (10, 10, 70, 50), text="第一段"),
+            RenderItem("translated_text", ["p010b0001"], (20, 16, 80, 55), text="同源拆分"),
+        ])
+
+        issues = qa_visual.detect_geometry_issues(plan, page_size=(100, 100))
 
         self.assertEqual([issue.category for issue in issues], ["text_overlap"])
 
@@ -350,45 +309,30 @@ class VisualQaImageTests(unittest.TestCase):
             self.assertEqual(report.error_count, 0)
 
     def test_geometry_checks_report_item_outside_page_bounds(self):
-        plan = {
-            "page_num": 11,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p011b0001"],
-                    "bbox": [-12, 10, 40, 30],
-                    "text": "越界",
-                }
-            ],
-        }
+        plan = PageRenderPlan(11, items=[
+            RenderItem("translated_text", ["p011b0001"], (-12, 10, 40, 30), text="越界"),
+        ])
 
-        issues = qa_visual.detect_geometry_issues(qa_plan_fixture(plan), page_size=(100, 100))
+        issues = qa_visual.detect_geometry_issues(plan, page_size=(100, 100))
 
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].category, "page_bounds")
         self.assertEqual(issues[0].source_ids, ["p011b0001"])
         self.assertEqual(issues[0].bbox, (-12.0, 10.0, 40.0, 30.0))
 
+        plan.items[0].bbox = (10, 10, 40, 30)
+        self.assertEqual(qa_visual.detect_geometry_issues(plan, (100, 100)), [])
+
     def test_image_clip_boundary_checks_report_likely_clipped_content(self):
-        plan = {
-            "page_num": 12,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [20, 20, 50, 50],
-                }
-            ],
-        }
+        plan = PageRenderPlan(12, items=[
+            RenderItem("original_image_clip", ["p012b0003"], (20, 20, 50, 50)),
+        ])
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-012.png"
-            image = Image.new("RGB", (100, 100), "white")
-            draw = ImageDraw.Draw(image)
-            draw.rectangle((19, 30, 20, 40), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (19, 30, 20, 40))
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
@@ -400,31 +344,16 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues[0].artifact_paths["source_png"], str(source_png))
 
     def test_image_clip_boundary_checks_allow_dark_excess_covered_by_sibling_clip(self):
-        plan = {
-            "page_num": 12,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [20, 20, 50, 50],
-                },
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [18, 20, 50, 50],
-                },
-            ],
-        }
+        plan = PageRenderPlan(12, items=[
+            RenderItem("original_image_clip", ["p012b0003"], (20, 20, 50, 50), component_id="p012c0001"),
+            RenderItem("original_image_clip", ["p012b0003"], (18, 20, 50, 50), component_id="p012c0001"),
+        ])
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-012.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((19, 30, 20, 40), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (19, 30, 20, 40))
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
@@ -432,31 +361,16 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertNotIn("clipped_content", {issue.category for issue in issues})
 
     def test_image_clip_boundary_checks_report_dark_excess_in_sibling_gap(self):
-        plan = {
-            "page_num": 12,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [20, 20, 50, 50],
-                },
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [54, 20, 80, 50],
-                },
-            ],
-        }
+        plan = PageRenderPlan(12, items=[
+            RenderItem("original_image_clip", ["p012b0003"], (20, 20, 50, 50), component_id="p012c0001"),
+            RenderItem("original_image_clip", ["p012b0003"], (54, 20, 80, 50), component_id="p012c0001"),
+        ])
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-012.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((51, 30, 52, 40), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (51, 30, 52, 40))
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
@@ -464,37 +378,13 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertIn("clipped_content", {issue.category for issue in issues})
 
     def test_image_clip_boundary_checks_allow_split_edge_covered_by_sibling_and_translated_blocks(self):
-        plan = {
-            "page_num": 12,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0001"],
-                    "bbox": [20, 20, 50, 50],
-                },
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0002"],
-                    "bbox": [20, 50, 30, 70],
-                },
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [40, 50, 50, 70],
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p012b0004",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                }
-            ],
-        }
+        plan = PageRenderPlan(12, items=[
+            RenderItem("original_image_clip", ["p012b0001"], (20, 20, 50, 50), component_id="p012c0001"),
+            RenderItem("original_image_clip", ["p012b0002"], (20, 50, 30, 70), component_id="p012c0001"),
+            RenderItem("original_image_clip", ["p012b0003"], (40, 50, 50, 70), component_id="p012c0001"),
+        ], coverage=[
+            CoverageSource("p012b0004", "body"),
+        ])
         source_blocks = [
             {
                 "id": "p012b0004",
@@ -507,12 +397,10 @@ class VisualQaImageTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-012.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((20, 50, 49, 52), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (20, 50, 49, 52))
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
                 source_blocks=source_blocks,
@@ -522,31 +410,16 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertNotIn("clipped_content", {issue.category for issue in issues})
 
     def test_image_clip_boundary_checks_allow_tiny_edge_bleed_explained_by_sibling_clip(self):
-        plan = {
-            "page_num": 12,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [20, 20, 50, 50],
-                },
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0004"],
-                    "bbox": [52, 20, 80, 50],
-                },
-            ],
-        }
+        plan = PageRenderPlan(12, items=[
+            RenderItem("original_image_clip", ["p012b0003"], (20, 20, 50, 50), component_id="p012c0001"),
+            RenderItem("original_image_clip", ["p012b0004"], (52, 20, 80, 50), component_id="p012c0001"),
+        ])
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-012.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((51, 30, 51, 40), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (51, 30, 51, 40))
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
@@ -554,31 +427,16 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertNotIn("clipped_content", {issue.category for issue in issues})
 
     def test_image_clip_boundary_checks_report_large_unexplained_edge_bleed(self):
-        plan = {
-            "page_num": 12,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [20, 20, 50, 50],
-                },
-                {
-                    "kind": "original_image_clip",
-                    "component_id": "p012c0001",
-                    "source_ids": ["p012b0004"],
-                    "bbox": [56, 20, 80, 50],
-                },
-            ],
-        }
+        plan = PageRenderPlan(12, items=[
+            RenderItem("original_image_clip", ["p012b0003"], (20, 20, 50, 50), component_id="p012c0001"),
+            RenderItem("original_image_clip", ["p012b0004"], (56, 20, 80, 50), component_id="p012c0001"),
+        ])
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-012.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((51, 30, 56, 40), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (51, 30, 56, 40))
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
@@ -586,25 +444,15 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertIn("clipped_content", {issue.category for issue in issues})
 
     def test_image_clip_boundary_checks_allow_content_away_from_clip_edges(self):
-        plan = {
-            "page_num": 12,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p012b0003"],
-                    "bbox": [20, 20, 50, 50],
-                }
-            ],
-        }
+        plan = PageRenderPlan(12, items=[
+            RenderItem("original_image_clip", ["p012b0003"], (20, 20, 50, 50)),
+        ])
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-012.png"
-            image = Image.new("RGB", (100, 100), "white")
-            draw = ImageDraw.Draw(image)
-            draw.rectangle((30, 30, 40, 40), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (30, 30, 40, 40))
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
@@ -612,30 +460,12 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues, [])
 
     def test_image_clip_boundary_checks_report_body_region_overcapture(self):
-        plan = {
-            "page_num": 13,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p013b0003", "p013b0004"],
-                    "bbox": [20, 20, 80, 80],
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p013b0003",
-                    "classification": "figure_region",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p013b0004",
-                    "classification": "body",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-            ],
-        }
+        plan = PageRenderPlan(13, items=[
+            RenderItem("original_image_clip", ["p013b0003", "p013b0004"], (20, 20, 80, 80)),
+        ], coverage=[
+            CoverageSource("p013b0003", "figure_region"),
+            CoverageSource("p013b0004", "body"),
+        ])
         blocks = [
             {
                 "id": "p013b0004",
@@ -648,10 +478,10 @@ class VisualQaImageTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-013.png"
-            Image.new("RGB", (100, 100), "white").save(source_png)
+            save_source_image(source_png)
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
                 source_blocks=blocks,
@@ -663,36 +493,13 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues[0].bbox, (30.0, 30.0, 70.0, 60.0))
 
     def test_image_clip_boundary_checks_report_overcaptured_body_not_in_clip_source_ids(self):
-        plan = {
-            "page_num": 13,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p013b0003"],
-                    "bbox": [20, 20, 80, 80],
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p013b0004"],
-                    "bbox": [30, 30, 70, 60],
-                    "text": "正文",
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p013b0003",
-                    "classification": "figure_region",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p013b0004",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
+        plan = PageRenderPlan(13, items=[
+            RenderItem("original_image_clip", ["p013b0003"], (20, 20, 80, 80)),
+            RenderItem("translated_text", ["p013b0004"], (30, 30, 70, 60), text="正文"),
+        ], coverage=[
+            CoverageSource("p013b0003", "figure_region"),
+            CoverageSource("p013b0004", "body"),
+        ])
         blocks = [
             {
                 "id": "p013b0004",
@@ -705,10 +512,10 @@ class VisualQaImageTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-013.png"
-            Image.new("RGB", (100, 100), "white").save(source_png)
+            save_source_image(source_png)
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
                 source_blocks=blocks,
@@ -719,36 +526,13 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues[0].source_ids, ["p013b0004"])
 
     def test_image_clip_boundary_checks_report_visual_owned_source_block_outside_clip(self):
-        plan = {
-            "page_num": 13,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p013b0003", "p013b0004"],
-                    "bbox": [40, 20, 80, 80],
-                    "component_id": "p013c0001",
-                    "component_kind": "visual",
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p013b0003",
-                    "classification": "figure_region",
-                    "component_id": "p013c0001",
-                    "component_kind": "visual",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p013b0004",
-                    "classification": "figure_region",
-                    "component_id": "p013c0001",
-                    "component_kind": "visual",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-            ],
-        }
+        plan = PageRenderPlan(13, items=[
+            RenderItem("original_image_clip", ["p013b0003", "p013b0004"], (40, 20, 80, 80),
+                       component_id="p013c0001", component_kind="visual"),
+        ], coverage=[
+            CoverageSource("p013b0003", "figure_region", component_kind="visual", component_id="p013c0001"),
+            CoverageSource("p013b0004", "figure_region", component_kind="visual", component_id="p013c0001"),
+        ])
         blocks = [
             {
                 "id": "p013b0004",
@@ -761,12 +545,10 @@ class VisualQaImageTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-013.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((12, 32, 28, 58), fill="black")
-            image.save(source_png)
+            save_source_image(source_png, (12, 32, 28, 58))
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
                 source_blocks=blocks,
@@ -777,30 +559,12 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues[0].source_ids, ["p013b0004"])
 
     def test_image_clip_boundary_checks_allow_body_block_outside_clip_bbox(self):
-        plan = {
-            "page_num": 13,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p013b0003"],
-                    "bbox": [20, 20, 50, 50],
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p013b0004"],
-                    "bbox": [60, 60, 80, 80],
-                    "text": "正文",
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p013b0004",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
+        plan = PageRenderPlan(13, items=[
+            RenderItem("original_image_clip", ["p013b0003"], (20, 20, 50, 50)),
+            RenderItem("translated_text", ["p013b0004"], (60, 60, 80, 80), text="正文"),
+        ], coverage=[
+            CoverageSource("p013b0004", "body"),
+        ])
         blocks = [
             {
                 "id": "p013b0004",
@@ -813,10 +577,10 @@ class VisualQaImageTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-013.png"
-            Image.new("RGB", (100, 100), "white").save(source_png)
+            save_source_image(source_png)
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
                 source_blocks=blocks,
@@ -825,1019 +589,181 @@ class VisualQaImageTests(unittest.TestCase):
         self.assertEqual(issues, [])
 
     def test_style_checks_report_heading_style_mismatch(self):
-        plan = {
-            "page_num": 15,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p015b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "标题",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p015b0001",
-                    "classification": "heading",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                }
-            ],
-        }
+        plan = PageRenderPlan(15, items=[
+            RenderItem("translated_text", ["p015b0001"], (10, 10, 80, 30), text="标题", style_name="body",
+                       font_size=9.2),
+        ], coverage=[
+            CoverageSource("p015b0001", "heading"),
+        ])
 
-        issues = qa_visual.detect_style_issues(qa_plan_fixture(plan))
+        issues = qa_visual.detect_style_issues(plan)
 
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].category, "style_hierarchy")
         self.assertEqual(issues[0].source_ids, ["p015b0001"])
         self.assertEqual(issues[0].render_kind, "translated_text")
 
-    def test_style_checks_allow_heading_classification_with_subheading_style(self):
-        plan = {
-            "page_num": 15,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p015b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "3.1 子标题",
-                    "style_name": "subheading",
-                    "font_size": 10.2,
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p015b0001",
-                    "classification": "heading",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                }
-            ],
-        }
+        plan.items[0].style_name = "heading"
+        plan.items[0].font_size = layout.text_style("heading").font_size
+        self.assertEqual(qa_visual.detect_style_issues(plan), [])
 
-        issues = qa_visual.detect_style_issues(qa_plan_fixture(plan))
+    def test_style_checks_allow_heading_classification_with_subheading_style(self):
+        plan = PageRenderPlan(15, items=[
+            RenderItem("translated_text", ["p015b0001"], (10, 10, 80, 30), text="3.1 子标题",
+                       style_name="subheading", font_size=10.2),
+        ], coverage=[
+            CoverageSource("p015b0001", "heading"),
+        ])
+
+        issues = qa_visual.detect_style_issues(plan)
 
         self.assertEqual(issues, [])
 
     def test_style_checks_report_body_font_inconsistency(self):
-        plan = {
-            "page_num": 16,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p016b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p016b0002"],
-                    "bbox": [10, 40, 80, 60],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 8.0,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p016b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p016b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
+        plan = PageRenderPlan(16, items=[
+            RenderItem("translated_text", ["p016b0001"], (10, 10, 80, 30), text="正文一", style_name="body",
+                       font_size=9.2),
+            RenderItem("translated_text", ["p016b0002"], (10, 40, 80, 60), text="正文二", style_name="body",
+                       font_size=8.0),
+        ], coverage=[
+            CoverageSource("p016b0001", "body"),
+            CoverageSource("p016b0002", "body"),
+        ])
 
-        issues = qa_visual.detect_style_issues(qa_plan_fixture(plan))
+        issues = qa_visual.detect_style_issues(plan)
 
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].category, "body_font_consistency")
         self.assertEqual(issues[0].source_ids, ["p016b0002"])
         self.assertEqual(issues[0].bbox, (10.0, 40.0, 80.0, 60.0))
 
-    def test_style_checks_allow_body_font_difference_with_explicit_policy(self):
-        plan = {
-            "page_num": 16,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p016b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p016b0002"],
-                    "bbox": [10, 40, 80, 60],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 8.0,
-                    "fallback_reason": "body_flow_compact",
-                    "layout_role": "body_flow",
-                    "font_policy": "compact_body_flow",
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p016b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p016b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
+        plan.items[1].font_size = plan.items[0].font_size
+        self.assertEqual(qa_visual.detect_style_issues(plan), [])
 
-        issues = qa_visual.detect_style_issues(qa_plan_fixture(plan))
+    def test_style_checks_allow_body_font_difference_with_explicit_policy(self):
+        plan = PageRenderPlan(16, items=[
+            RenderItem("translated_text", ["p016b0001"], (10, 10, 80, 30), text="正文一", style_name="body",
+                       font_size=9.2),
+            RenderItem("translated_text", ["p016b0002"], (10, 40, 80, 60), text="正文二", style_name="body",
+                       font_size=8.0, fallback_reason="body_flow_compact", layout_role="body_flow",
+                       font_policy="compact_body_flow"),
+        ], coverage=[
+            CoverageSource("p016b0001", "body"),
+            CoverageSource("p016b0002", "body"),
+        ])
+
+        issues = qa_visual.detect_style_issues(plan)
 
         self.assertEqual(issues, [])
 
     def test_style_checks_do_not_use_fallback_body_item_as_baseline(self):
-        plan = {
-            "page_num": 16,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p016b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "压缩正文",
-                    "style_name": "body",
-                    "font_size": 8.0,
-                    "fallback_reason": "body_flow_compact",
-                    "layout_role": "body_flow",
-                    "font_policy": "compact_body_flow",
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p016b0002"],
-                    "bbox": [10, 40, 80, 60],
-                    "text": "正常正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p016b0003"],
-                    "bbox": [10, 70, 80, 90],
-                    "text": "正常正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p016b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p016b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p016b0003",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
+        plan = PageRenderPlan(16, items=[
+            RenderItem("translated_text", ["p016b0001"], (10, 10, 80, 30), text="压缩正文", style_name="body",
+                       font_size=8.0, fallback_reason="body_flow_compact", layout_role="body_flow",
+                       font_policy="compact_body_flow"),
+            RenderItem("translated_text", ["p016b0002"], (10, 40, 80, 60), text="正常正文一", style_name="body",
+                       font_size=9.2),
+            RenderItem("translated_text", ["p016b0003"], (10, 70, 80, 90), text="正常正文二", style_name="body",
+                       font_size=9.2),
+        ], coverage=[
+            CoverageSource("p016b0001", "body"),
+            CoverageSource("p016b0002", "body"),
+            CoverageSource("p016b0003", "body"),
+        ])
 
-        issues = qa_visual.detect_style_issues(qa_plan_fixture(plan))
+        issues = qa_visual.detect_style_issues(plan)
 
         self.assertEqual(issues, [])
 
-    def test_body_flow_whitespace_check_reports_warning_by_default(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
+    def test_body_flow_whitespace_severity(self):
+        plan = body_flow_plan()
+        for options, severity in (({}, "warning"), ({"strict": True}, "error")):
+            with self.subTest(severity=severity):
+                issues = qa_visual.detect_body_flow_whitespace_issues(plan, **options)
+                self.assertEqual([(issue.category, issue.severity, issue.source_ids) for issue in issues],
+                                 [("body_flow_whitespace", severity, ["p018b0001", "p018b0002"])])
 
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan))
+    def test_body_flow_whitespace_allows_reasonable_gap(self):
+        self.assertEqual(qa_visual.detect_body_flow_whitespace_issues(body_flow_plan(second_top=38)), [])
 
-        self.assertEqual(len(issues), 1)
-        self.assertEqual(issues[0].category, "body_flow_whitespace")
-        self.assertEqual(issues[0].severity, "warning")
-        self.assertEqual(issues[0].source_ids, ["p018b0001", "p018b0002"])
-
-    def test_body_flow_whitespace_check_reports_error_when_strict(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
-
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan), strict=True)
-
-        self.assertEqual(len(issues), 1)
-        self.assertEqual(issues[0].severity, "error")
-
-    def test_body_flow_whitespace_check_allows_reasonable_gap(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 38, 80, 58],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
-
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan))
-
-        self.assertEqual(issues, [])
-
-    def test_body_flow_whitespace_check_allows_gap_with_protected_barrier(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p018b0003"],
-                    "bbox": [10, 40, 80, 80],
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0003",
-                    "classification": "figure_region",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-            ],
-        }
-
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan), strict=True)
-
-        self.assertEqual(issues, [])
-
-    def test_body_flow_whitespace_check_reports_gap_when_other_column_interleaves(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "左栏正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [120, 45, 190, 65],
-                    "text": "右栏正文",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0003"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "左栏正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0003",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
-
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan))
-
-        self.assertEqual(len(issues), 1)
-        self.assertEqual(issues[0].source_ids, ["p018b0001", "p018b0003"])
-
-    def test_body_flow_whitespace_check_reports_gap_with_tiny_protected_sliver(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p018b0003"],
-                    "bbox": [10, 40, 80, 41],
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0003",
-                    "classification": "figure_region",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-            ],
-        }
-
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan))
-
-        self.assertEqual(len(issues), 1)
-        self.assertEqual(issues[0].category, "body_flow_whitespace")
-
-    def test_body_flow_whitespace_check_reports_gap_with_reference_anchor(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "original_selectable_text",
-                    "source_ids": ["p018b0003"],
-                    "bbox": [15, 45, 70, 55],
-                    "text": "anchor",
-                    "style_name": "reference",
-                    "font_size": 7.0,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0003",
-                    "classification": "reference",
-                    "render_kind": "original_selectable_text",
-                    "rendered": True,
-                },
-            ],
-        }
-
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan))
-
-        self.assertEqual(len(issues), 1)
-        self.assertEqual(issues[0].category, "body_flow_whitespace")
-
-    def test_body_flow_whitespace_check_allows_gap_with_subheading_barrier(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0003"],
-                    "bbox": [10, 50, 80, 66],
-                    "text": "2.1 小节",
-                    "style_name": "subheading",
-                    "font_size": 10.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0003",
-                    "classification": "subheading",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
-
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan))
-
-        self.assertEqual(issues, [])
-
-    def test_body_flow_whitespace_check_allows_serialized_protected_region_barrier(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "protected_regions": [{"bbox": [10, 42, 80, 76]}],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
-
-        issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(plan))
-
-        self.assertEqual(issues, [])
-
-
-class VisualQaRulePairTests(unittest.TestCase):
-    def assertCategoryReported(self, issues, category):
-        self.assertIn(category, {issue.category for issue in issues})
-
-    def assertCategoryAbsent(self, issues, category):
-        self.assertNotIn(category, {issue.category for issue in issues})
-
-    def test_blank_clip_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        plan = {
-            "page_num": 20,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p020b0001"],
-                    "bbox": [10, 10, 30, 30],
-                }
-            ],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            bad_png = Path(tmp_dir) / "bad.png"
-            corrected_png = Path(tmp_dir) / "corrected.png"
-            Image.new("RGB", (100, 100), "white").save(bad_png)
-            corrected = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(corrected).rectangle((12, 12, 20, 20), fill="black")
-            corrected.save(corrected_png)
-
-            bad_issues = qa_visual.detect_blank_image_clips(qa_plan_fixture(plan), bad_png, page_size=(100, 100))
-            corrected_issues = qa_visual.detect_blank_image_clips(
-                qa_plan_fixture(plan),
-                corrected_png,
-                page_size=(100, 100),
-            )
-
-        self.assertCategoryReported(bad_issues, "blank_clip")
-        self.assertCategoryAbsent(corrected_issues, "blank_clip")
-
-    def test_text_protected_overlap_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        bad_plan = {
-            "page_num": 21,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p021b0001"],
-                    "bbox": [10, 10, 80, 50],
-                    "text": "正文",
-                },
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p021b0002"],
-                    "bbox": [20, 18, 90, 55],
-                },
-            ],
-        }
-        corrected_plan = {
-            "page_num": 21,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p021b0001"],
-                    "bbox": [10, 60, 80, 80],
-                    "text": "正文",
-                },
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p021b0002"],
-                    "bbox": [20, 18, 90, 55],
-                },
-            ],
-        }
-
-        bad_issues = qa_visual.detect_geometry_issues(qa_plan_fixture(bad_plan), page_size=(100, 100))
-        corrected_issues = qa_visual.detect_geometry_issues(qa_plan_fixture(corrected_plan), page_size=(100, 100))
-
-        self.assertCategoryReported(bad_issues, "text_protected_overlap")
-        self.assertCategoryAbsent(corrected_issues, "text_protected_overlap")
-
-    def test_text_overlap_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        bad_plan = {
-            "page_num": 22,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p022b0001"],
-                    "bbox": [10, 10, 70, 50],
-                    "text": "第一段",
-                },
-                {
-                    "kind": "original_selectable_text",
-                    "source_ids": ["p022b0002"],
-                    "bbox": [20, 16, 80, 55],
-                    "text": "第二段",
-                },
-            ],
-        }
-        corrected_plan = {
-            "page_num": 22,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p022b0001"],
-                    "bbox": [10, 10, 70, 50],
-                    "text": "第一段",
-                },
-                {
-                    "kind": "original_selectable_text",
-                    "source_ids": ["p022b0002"],
-                    "bbox": [10, 60, 70, 80],
-                    "text": "第二段",
-                },
-            ],
-        }
-
-        bad_issues = qa_visual.detect_geometry_issues(qa_plan_fixture(bad_plan), page_size=(100, 100))
-        corrected_issues = qa_visual.detect_geometry_issues(qa_plan_fixture(corrected_plan), page_size=(100, 100))
-
-        self.assertCategoryReported(bad_issues, "text_overlap")
-        self.assertCategoryAbsent(corrected_issues, "text_overlap")
-
-    def test_page_bounds_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        bad_plan = {
-            "page_num": 23,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p023b0001"],
-                    "bbox": [-12, 10, 40, 30],
-                    "text": "越界",
-                }
-            ],
-        }
-        corrected_plan = {
-            "page_num": 23,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p023b0001"],
-                    "bbox": [10, 10, 40, 30],
-                    "text": "正文",
-                }
-            ],
-        }
-
-        bad_issues = qa_visual.detect_geometry_issues(qa_plan_fixture(bad_plan), page_size=(100, 100))
-        corrected_issues = qa_visual.detect_geometry_issues(qa_plan_fixture(corrected_plan), page_size=(100, 100))
-
-        self.assertCategoryReported(bad_issues, "page_bounds")
-        self.assertCategoryAbsent(corrected_issues, "page_bounds")
+    def test_body_flow_whitespace_respects_column_and_barrier_geometry(self):
+        cases = [
+            ("figure", RenderItem("original_image_clip", ["fig"], (10, 40, 80, 80)), "figure_region", False),
+            ("source-less clip", RenderItem("original_image_clip", [], (10, 42, 80, 76)), "", False),
+            ("thin sliver", RenderItem("original_image_clip", ["fig"], (10, 40, 80, 41)), "figure_region", True),
+            ("reference", RenderItem("original_selectable_text", ["ref"], (15, 45, 70, 55),
+                                     text="anchor", style_name="reference", font_size=7), "reference", True),
+            ("subheading", RenderItem("translated_text", ["head"], (10, 50, 80, 66),
+                                      text="2.1 小节", style_name="subheading", font_size=10.2), "subheading", False),
+            ("other column", RenderItem("translated_text", ["right"], (120, 45, 190, 65),
+                                        text="右栏正文", style_name="body", font_size=9.2), "body", True),
+        ]
+        for label, item, classification, reports_gap in cases:
+            with self.subTest(barrier=label):
+                plan = body_flow_plan()
+                plan.items.insert(1, item)
+                for source_id in item.source_ids:
+                    plan.coverage.append(CoverageSource(source_id, classification))
+                issues = qa_visual.detect_body_flow_whitespace_issues(plan)
+                expected = [("body_flow_whitespace", ["p018b0001", "p018b0002"])] if reports_gap else []
+                self.assertEqual([(issue.category, issue.source_ids) for issue in issues], expected)
 
     def test_clipped_content_rule_passes_with_two_point_visual_padding(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-024.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((20, 30, 21, 40), fill="black")
-            image.save(source_png)
-            plan = {
-                "page_num": 24,
-                "render_items": [
-                    {
-                        "kind": "original_image_clip",
-                        "source_ids": ["p024b0001"],
-                        "bbox": [18, 20, 50, 50],
-                    }
-                ],
-            }
+            save_source_image(source_png, (20, 30, 21, 40))
+            plan = PageRenderPlan(24, items=[
+                RenderItem("original_image_clip", ["p024b0001"], (18, 20, 50, 50)),
+            ])
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
 
-        self.assertCategoryAbsent(issues, "clipped_content")
+        self.assertNotIn("clipped_content", {issue.category for issue in issues})
 
     def test_clipped_content_rule_allows_minor_component_edge_bleed(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-024.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((51, 30, 51, 40), fill="black")
-            image.save(source_png)
-            plan = {
-                "page_num": 24,
-                "render_items": [
-                    {
-                        "kind": "original_image_clip",
-                        "component_id": "p024c0001",
-                        "source_ids": ["p024b0001"],
-                        "bbox": [20, 20, 50, 50],
-                    },
-                    {
-                        "kind": "original_image_clip",
-                        "component_id": "p024c0001",
-                        "source_ids": ["p024b0002"],
-                        "bbox": [52, 20, 80, 50],
-                    },
-                ],
-            }
+            save_source_image(source_png, (51, 30, 51, 40))
+            plan = PageRenderPlan(24, items=[
+                RenderItem("original_image_clip", ["p024b0001"], (20, 20, 50, 50), component_id="p024c0001"),
+                RenderItem("original_image_clip", ["p024b0002"], (52, 20, 80, 50), component_id="p024c0001"),
+            ])
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
 
-        self.assertCategoryAbsent(issues, "clipped_content")
-
-    def test_clipped_content_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            source_png = Path(tmp_dir) / "page-024.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((19, 30, 20, 40), fill="black")
-            image.save(source_png)
-
-            bad_plan = {
-                "page_num": 24,
-                "render_items": [
-                    {
-                        "kind": "original_image_clip",
-                        "source_ids": ["p024b0001"],
-                        "bbox": [20, 20, 50, 50],
-                    }
-                ],
-            }
-            corrected_plan = {
-                "page_num": 24,
-                "render_items": [
-                    {
-                        "kind": "original_image_clip",
-                        "source_ids": ["p024b0001"],
-                        "bbox": [16, 20, 50, 50],
-                    }
-                ],
-            }
-
-            bad_issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(bad_plan),
-                source_png,
-                page_size=(100, 100),
-            )
-            corrected_issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(corrected_plan),
-                source_png,
-                page_size=(100, 100),
-            )
-
-        self.assertCategoryReported(bad_issues, "clipped_content")
-        self.assertCategoryAbsent(corrected_issues, "clipped_content")
+        self.assertNotIn("clipped_content", {issue.category for issue in issues})
 
     def test_clipped_content_rule_allows_dark_content_on_inside_clip_edge(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-024.png"
-            image = Image.new("RGB", (100, 100), "white")
-            ImageDraw.Draw(image).rectangle((20, 30, 21, 40), fill="black")
-            image.save(source_png)
-            plan = {
-                "page_num": 24,
-                "render_items": [
-                    {
-                        "kind": "original_image_clip",
-                        "source_ids": ["p024b0001"],
-                        "bbox": [20, 20, 50, 50],
-                    }
-                ],
-            }
+            save_source_image(source_png, (20, 30, 21, 40))
+            plan = PageRenderPlan(24, items=[
+                RenderItem("original_image_clip", ["p024b0001"], (20, 20, 50, 50)),
+            ])
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
             )
 
-        self.assertCategoryAbsent(issues, "clipped_content")
-
-    def test_region_overcapture_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            source_png = Path(tmp_dir) / "page-025.png"
-            Image.new("RGB", (100, 100), "white").save(source_png)
-            bad_plan = {
-                "page_num": 25,
-                "render_items": [
-                    {
-                        "kind": "original_image_clip",
-                        "source_ids": ["p025b0001"],
-                        "bbox": [20, 20, 80, 80],
-                    }
-                ],
-                "coverage_ledger": [
-                    {
-                        "block_id": "p025b0002",
-                        "classification": "body",
-                        "render_kind": "translated_text",
-                        "rendered": True,
-                    }
-                ],
-            }
-            corrected_plan = {
-                "page_num": 25,
-                "render_items": [
-                    {
-                        "kind": "original_image_clip",
-                        "source_ids": ["p025b0001"],
-                        "bbox": [20, 20, 50, 50],
-                    }
-                ],
-                "coverage_ledger": bad_plan["coverage_ledger"],
-            }
-            bad_blocks = [
-                {
-                    "id": "p025b0002",
-                    "text": "This body prose should be translated into Chinese.",
-                    "xMin": 30,
-                    "yMin": 30,
-                    "xMax": 70,
-                    "yMax": 60,
-                }
-            ]
-            corrected_blocks = [
-                {
-                    "id": "p025b0002",
-                    "text": "This body prose should be translated into Chinese.",
-                    "xMin": 60,
-                    "yMin": 60,
-                    "xMax": 80,
-                    "yMax": 80,
-                }
-            ]
-
-            bad_issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(bad_plan),
-                source_png,
-                page_size=(100, 100),
-                source_blocks=bad_blocks,
-            )
-            corrected_issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(corrected_plan),
-                source_png,
-                page_size=(100, 100),
-                source_blocks=corrected_blocks,
-            )
-
-        self.assertCategoryReported(bad_issues, "region_overcapture")
-        self.assertCategoryAbsent(corrected_issues, "region_overcapture")
+        self.assertNotIn("clipped_content", {issue.category for issue in issues})
 
     def test_region_overcapture_rule_ignores_nonprose_table_cells_but_reports_prose(self):
-        plan = {
-            "page_num": 25,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p025b0001"],
-                    "bbox": [20, 20, 90, 90],
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p025b0002",
-                    "classification": "body",
-                    "component_kind": "translated_text",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p025b0003",
-                    "classification": "body",
-                    "component_kind": "translated_text",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
+        plan = PageRenderPlan(25, items=[
+            RenderItem("original_image_clip", ["p025b0001"], (20, 20, 90, 90)),
+        ], coverage=[
+            CoverageSource("p025b0002", "body", component_kind="translated_text"),
+            CoverageSource("p025b0003", "body", component_kind="translated_text"),
+        ])
         blocks = [
             {
                 "id": "p025b0002",
@@ -1858,10 +784,10 @@ class VisualQaRulePairTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-025.png"
-            Image.new("RGB", (100, 100), "white").save(source_png)
+            save_source_image(source_png)
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
                 source_blocks=blocks,
@@ -1873,29 +799,13 @@ class VisualQaRulePairTests(unittest.TestCase):
     def test_region_overcapture_rule_uses_component_ownership_before_body_classification(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             source_png = Path(tmp_dir) / "page-025.png"
-            Image.new("RGB", (100, 100), "white").save(source_png)
-            plan = {
-                "page_num": 25,
-                "render_items": [
-                    {
-                        "kind": "original_image_clip",
-                        "source_ids": ["p025b0001", "p025b0002"],
-                        "bbox": [20, 20, 80, 80],
-                        "component_id": "p025c0001",
-                        "component_kind": "visual",
-                    }
-                ],
-                "coverage_ledger": [
-                    {
-                        "block_id": "p025b0002",
-                        "classification": "body",
-                        "component_id": "p025c0001",
-                        "component_kind": "visual",
-                        "render_kind": "original_image_clip",
-                        "rendered": True,
-                    }
-                ],
-            }
+            save_source_image(source_png)
+            plan = PageRenderPlan(25, items=[
+                RenderItem("original_image_clip", ["p025b0001", "p025b0002"], (20, 20, 80, 80),
+                           component_id="p025c0001", component_kind="visual"),
+            ], coverage=[
+                CoverageSource("p025b0002", "body", component_kind="visual", component_id="p025c0001"),
+            ])
             blocks = [
                 {
                     "id": "p025b0002",
@@ -1908,189 +818,26 @@ class VisualQaRulePairTests(unittest.TestCase):
             ]
 
             issues = qa_visual.detect_image_clip_boundary_issues(
-                qa_plan_fixture(plan),
+                plan,
                 source_png,
                 page_size=(100, 100),
                 source_blocks=blocks,
             )
 
-        self.assertCategoryAbsent(issues, "region_overcapture")
-
-    def test_style_hierarchy_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        bad_plan = {
-            "page_num": 26,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p026b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "标题",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p026b0001",
-                    "classification": "heading",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                }
-            ],
-        }
-        corrected_plan = {
-            **bad_plan,
-            "render_items": [
-                {
-                    **bad_plan["render_items"][0],
-                    "style_name": "heading",
-                    "font_size": layout.text_style("heading").font_size,
-                }
-            ],
-        }
-
-        bad_issues = qa_visual.detect_style_issues(qa_plan_fixture(bad_plan))
-        corrected_issues = qa_visual.detect_style_issues(qa_plan_fixture(corrected_plan))
-
-        self.assertCategoryReported(bad_issues, "style_hierarchy")
-        self.assertCategoryAbsent(corrected_issues, "style_hierarchy")
+        self.assertNotIn("region_overcapture", {issue.category for issue in issues})
 
     def test_style_hierarchy_allows_explicit_callout_heading_role_split(self):
-        plan = {
-            "page_num": 134,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p134b0002"],
-                    "bbox": [148.0, 328.0, 500.0, 348.0],
-                    "text": "危险信号：实现文档",
-                    "style_name": "heading",
-                    "font_size": 13.2,
-                    "layout_role": "callout",
-                    "font_policy": "source_adapted",
-                    "fallback_reason": "callout_heading",
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p134b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                    "fallback_reason": "callout_heading",
-                }
-            ],
-        }
+        plan = PageRenderPlan(134, items=[
+            RenderItem("translated_text", ["p134b0002"], (148.0, 328.0, 500.0, 348.0), text="危险信号：实现文档",
+                       style_name="heading", font_size=13.2, layout_role="callout",
+                       font_policy="source_adapted", fallback_reason="callout_heading"),
+        ], coverage=[
+            CoverageSource("p134b0002", "body"),
+        ])
 
-        issues = qa_visual.detect_style_issues(qa_plan_fixture(plan))
+        issues = qa_visual.detect_style_issues(plan)
 
-        self.assertCategoryAbsent(issues, "style_hierarchy")
-
-    def test_body_font_consistency_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        bad_plan = {
-            "page_num": 27,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p027b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p027b0002"],
-                    "bbox": [10, 40, 80, 60],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 8.0,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p027b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p027b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
-        corrected_plan = {
-            **bad_plan,
-            "render_items": [
-                bad_plan["render_items"][0],
-                {
-                    **bad_plan["render_items"][1],
-                    "font_size": 9.2,
-                },
-            ],
-        }
-
-        bad_issues = qa_visual.detect_style_issues(qa_plan_fixture(bad_plan))
-        corrected_issues = qa_visual.detect_style_issues(qa_plan_fixture(corrected_plan))
-
-        self.assertCategoryReported(bad_issues, "body_font_consistency")
-        self.assertCategoryAbsent(corrected_issues, "body_font_consistency")
-
-    def test_body_flow_whitespace_rule_fails_bad_plan_and_passes_corrected_plan(self):
-        bad_plan = {
-            "page_num": 28,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p028b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p028b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p028b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p028b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-        }
-        corrected_plan = {
-            **bad_plan,
-            "render_items": [
-                bad_plan["render_items"][0],
-                {
-                    **bad_plan["render_items"][1],
-                    "bbox": [10, 38, 80, 58],
-                },
-            ],
-        }
-
-        bad_issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(bad_plan))
-        corrected_issues = qa_visual.detect_body_flow_whitespace_issues(qa_plan_fixture(corrected_plan))
-
-        self.assertCategoryReported(bad_issues, "body_flow_whitespace")
-        self.assertCategoryAbsent(corrected_issues, "body_flow_whitespace")
+        self.assertNotIn("style_hierarchy", {issue.category for issue in issues})
 
 
 class VisualQaRenderTests(unittest.TestCase):
@@ -2181,58 +928,25 @@ class VisualQaReportTests(unittest.TestCase):
                          {"missing_ownership", "text_protected_overlap", "body_font_consistency"})
 
     def test_detect_ownership_issues_maps_validation_codes(self):
-        plan = {
-            "page_num": 21,
-            "ownership_validation": {
-                "ok": False,
-                "issues": [
-                    {
-                        "issue_code": "duplicate_owner",
-                        "severity": "error",
-                        "message": "source block p021b0001 has multiple owners",
-                        "source_ids": ["p021b0001"],
-                        "component_ids": ["p021c0001", "p021c0002"],
-                        "bboxes": [[10, 20, 30, 40]],
-                    },
-                    {
-                        "issue_code": "text_over_visual_component",
-                        "severity": "warning",
-                        "message": "text overlaps visual component",
-                        "source_ids": ["p021b0002"],
-                        "component_ids": ["p021c0003", "p021c0002"],
-                        "bboxes": [[11, 21, 31, 41]],
-                    },
-                    {
-                        "issue_code": "visual_overcapture",
-                        "severity": "error",
-                        "message": "visual clip captures unrelated text",
-                        "source_ids": ["p021b0003"],
-                        "component_ids": ["p021c0004"],
-                        "bboxes": [[12, 22, 32, 42]],
-                    },
-                    {
-                        "issue_code": "missing_owner",
-                        "severity": "error",
-                        "message": "source block p021b0004 has no owner",
-                        "source_ids": ["p021b0004"],
-                    },
-                    {
-                        "issue_code": "invalid_owner",
-                        "severity": "warning",
-                        "message": "source block p021b0005 has invalid owner",
-                        "source_ids": ["p021b0005"],
-                    },
-                    {
-                        "issue_code": "ownership_violation",
-                        "severity": "error",
-                        "message": "ownership validation failed",
-                        "source_ids": ["p021b0006"],
-                    },
-                ],
-            },
-        }
+        plan = PageRenderPlan(21, ownership_validation=ownership.OwnershipValidationResult([
+            ownership.OwnershipIssue("duplicate_owner", "error", 21,
+                                     "source block p021b0001 has multiple owners", source_ids=["p021b0001"],
+                                     component_ids=["p021c0001", "p021c0002"], bboxes=[(10, 20, 30, 40)]),
+            ownership.OwnershipIssue("text_over_visual_component", "warning", 21,
+                                     "text overlaps visual component", source_ids=["p021b0002"],
+                                     component_ids=["p021c0003", "p021c0002"], bboxes=[(11, 21, 31, 41)]),
+            ownership.OwnershipIssue("visual_overcapture", "error", 21,
+                                     "visual clip captures unrelated text", source_ids=["p021b0003"],
+                                     component_ids=["p021c0004"], bboxes=[(12, 22, 32, 42)]),
+            ownership.OwnershipIssue("missing_owner", "error", 21, "source block p021b0004 has no owner",
+                                     source_ids=["p021b0004"]),
+            ownership.OwnershipIssue("invalid_owner", "warning", 21,
+                                     "source block p021b0005 has invalid owner", source_ids=["p021b0005"]),
+            ownership.OwnershipIssue("ownership_violation", "error", 21, "ownership validation failed",
+                                     source_ids=["p021b0006"]),
+        ]))
 
-        issues = qa_visual.detect_ownership_issues(qa_plan_fixture(plan))
+        issues = qa_visual.detect_ownership_issues(plan)
 
         self.assertEqual(
             [issue.category for issue in issues],
@@ -2453,286 +1167,56 @@ class VisualQaReportTests(unittest.TestCase):
         render_mock.assert_called_once()
         self.assertEqual(report_json["rendered_png_paths"]["4"], str(tmp_path / "rendered" / "page-004.png"))
 
-    def test_generate_visual_qa_report_includes_blank_clip_issues_when_source_pngs_given(self):
-        plan = {
-            "page_num": 6,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p006b0002"],
-                    "bbox": [10, 10, 30, 30],
-                    "fallback_reason": "visual_region",
-                }
-            ],
-            "coverage_ledger": [],
-            "protected_regions": [],
-            "validation_results": [],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-006.render-plan.json"
-            source_png = tmp_path / "page-006.png"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-            Image.new("RGB", (100, 100), "white").save(source_png)
+    def test_report_collects_geometry_style_and_source_image_findings(self):
+        plan = PageRenderPlan(14, page_size=(100, 100), items=[
+            RenderItem("original_image_clip", ["blank"], (10, 10, 30, 30)),
+            RenderItem("original_image_clip", ["figure", "captured"], (60, 60, 90, 90)),
+            RenderItem("translated_text", ["heading"], (-12, 40, 40, 55), text="标题",
+                       style_name="body", font_size=layout.BODY_FONT_SIZE),
+        ], coverage=[
+            CoverageSource("blank", "figure_region"), CoverageSource("figure", "figure_region"),
+            CoverageSource("captured", "body"), CoverageSource("heading", "heading"),
+        ])
+        blocks = [{"id": "captured", "text": "This prose should be translated into Chinese.",
+                   "xMin": 65, "yMin": 63, "xMax": 80, "yMax": 74}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "page-014.render-plan.json"
+            artifact.write_text(render_plan.render_plan_json_dumps(plan))
+            source_png = root / "page-014.png"
+            save_source_image(source_png, (59, 75, 60, 79))
+            with patch.object(Image, "open", wraps=Image.open) as open_image:
+                report = qa_visual.generate_visual_qa_report(
+                    [artifact], output_dir=root, source_png_paths={14: source_png},
+                    source_blocks_by_page={14: blocks},
+                )
+            open_image.assert_called_once_with(source_png)
+            payload = json.loads(report.json_path.read_text())
 
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=tmp_path,
-                source_png_paths={6: source_png},
-                page_size=(100, 100),
-            )
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["issue_count"], 5)
+        issues = {issue["category"]: issue for issue in payload["issues"]}
+        self.assertEqual(set(issues), {"blank_clip", "clipped_content", "region_overcapture",
+                                       "page_bounds", "style_hierarchy"})
+        self.assertEqual(issues["blank_clip"]["source_ids"], ["blank"])
+        self.assertEqual(issues["blank_clip"]["bbox"], [10, 10, 30, 30])
+        self.assertEqual(issues["blank_clip"]["render_kind"], "original_image_clip")
+        self.assertEqual(issues["blank_clip"]["artifact_paths"]["source_png"], str(source_png))
+        self.assertEqual(issues["page_bounds"]["bbox"], [-12, 40, 40, 55])
+        self.assertEqual(issues["region_overcapture"]["source_ids"], ["captured"])
 
-        self.assertEqual(report_json["issue_count"], 1)
-        self.assertEqual(report_json["issues"][0]["category"], "blank_clip")
-        self.assertEqual(report_json["issues"][0]["source_ids"], ["p006b0002"])
-        self.assertEqual(report_json["issues"][0]["bbox"], [10.0, 10.0, 30.0, 30.0])
-        self.assertEqual(report_json["issues"][0]["render_kind"], "original_image_clip")
-        self.assertEqual(report_json["issues"][0]["artifact_paths"]["source_png"], str(source_png))
-
-    def test_generate_visual_qa_report_includes_geometry_issues_when_page_size_given(self):
-        plan = {
-            "page_num": 8,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "style_name": "body",
-                    "font_size": layout.BODY_FONT_SIZE,
-                    "source_ids": ["p008b0001"],
-                    "bbox": [-12, 10, 40, 30],
-                    "text": "越界",
-                }
-            ],
-            "coverage_ledger": [],
-            "protected_regions": [],
-            "validation_results": [],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-008.render-plan.json"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=tmp_path,
-                page_size=(100, 140),
-            )
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(report_json["issue_count"], 1)
-        self.assertEqual(report_json["issues"][0]["category"], "page_bounds")
-        self.assertEqual(report_json["issues"][0]["bbox"], [-12.0, 10.0, 40.0, 30.0])
-
-    def test_generate_visual_qa_report_includes_image_clip_boundary_issues(self):
-        plan = {
-            "page_num": 14,
-            "render_items": [
-                {
-                    "kind": "original_image_clip",
-                    "source_ids": ["p014b0003", "p014b0004"],
-                    "bbox": [20, 20, 50, 50],
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p014b0003",
-                    "classification": "figure_region",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p014b0004",
-                    "classification": "body",
-                    "render_kind": "original_image_clip",
-                    "rendered": True,
-                },
-            ],
-            "protected_regions": [],
-            "validation_results": [],
-        }
-        blocks = [
-            {
-                "id": "p014b0004",
-                "text": "This body prose should be translated into Chinese.",
-                "xMin": 30,
-                "yMin": 30,
-                "xMax": 45,
-                "yMax": 40,
-            }
-        ]
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-014.render-plan.json"
-            source_png = tmp_path / "page-014.png"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-            image = Image.new("RGB", (100, 100), "white")
-            draw = ImageDraw.Draw(image)
-            draw.rectangle((19, 30, 20, 40), fill="black")
-            image.save(source_png)
-
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=tmp_path,
-                source_png_paths={14: source_png},
-                source_blocks_by_page={14: blocks},
-                page_size=(100, 100),
-            )
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(report_json["issue_count"], 2)
-        self.assertEqual(
-            {issue["category"] for issue in report_json["issues"]},
-            {"clipped_content", "region_overcapture"},
-        )
-
-    def test_generate_visual_qa_report_includes_style_issues_when_page_size_given(self):
-        plan = {
-            "page_num": 17,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p017b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "标题",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                }
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p017b0001",
-                    "classification": "heading",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                }
-            ],
-            "protected_regions": [],
-            "validation_results": [],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-017.render-plan.json"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=tmp_path,
-                page_size=(100, 140),
-            )
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(report_json["issue_count"], 1)
-        self.assertEqual(report_json["issues"][0]["category"], "style_hierarchy")
-
-    def test_generate_visual_qa_report_includes_body_flow_warning_by_default(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-            "protected_regions": [],
-            "validation_results": [],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-018.render-plan.json"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=tmp_path,
-                page_size=(100, 140),
-            )
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(report_json["issue_count"], 1)
-        self.assertEqual(report_json["warning_count"], 1)
-        self.assertEqual(report_json["issues"][0]["category"], "body_flow_whitespace")
-        self.assertEqual(report_json["issues"][0]["severity"], "warning")
-
-    def test_generate_visual_qa_report_includes_body_flow_error_when_strict(self):
-        plan = {
-            "page_num": 18,
-            "render_items": [
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0001"],
-                    "bbox": [10, 10, 80, 30],
-                    "text": "正文一",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-                {
-                    "kind": "translated_text",
-                    "source_ids": ["p018b0002"],
-                    "bbox": [10, 90, 80, 110],
-                    "text": "正文二",
-                    "style_name": "body",
-                    "font_size": 9.2,
-                },
-            ],
-            "coverage_ledger": [
-                {
-                    "block_id": "p018b0001",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-                {
-                    "block_id": "p018b0002",
-                    "classification": "body",
-                    "render_kind": "translated_text",
-                    "rendered": True,
-                },
-            ],
-            "protected_regions": [],
-            "validation_results": [],
-        }
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            plan_path = tmp_path / "page-018.render-plan.json"
-            plan_path.write_text(json.dumps(plan), encoding="utf-8")
-
-            report = qa_visual.generate_visual_qa_report(
-                [plan_path],
-                output_dir=tmp_path,
-                page_size=(100, 140),
-                strict_body_flow=True,
-            )
-            report_json = json.loads(report.json_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(report_json["issue_count"], 1)
-        self.assertEqual(report_json["error_count"], 1)
-        self.assertEqual(report_json["issues"][0]["severity"], "error")
+    def test_report_body_flow_warning_and_strict_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "page-018.render-plan.json"
+            artifact.write_text(render_plan.render_plan_json_dumps(body_flow_plan()))
+            for options, severity in (({}, "warning"), ({"strict_body_flow": True}, "error")):
+                with self.subTest(severity=severity):
+                    report = qa_visual.generate_visual_qa_report([artifact], output_dir=root, **options)
+                    payload = json.loads(report.json_path.read_text())
+                    self.assertEqual(payload["issue_count"], 1)
+                    self.assertEqual(payload[f"{severity}_count"], 1)
+                    self.assertEqual([(issue["category"], issue["severity"]) for issue in payload["issues"]],
+                                     [("body_flow_whitespace", severity)])
 
 
 if __name__ == "__main__":

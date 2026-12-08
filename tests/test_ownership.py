@@ -89,6 +89,26 @@ class OwnershipSerializationTests(unittest.TestCase):
 
 
 class OwnershipValidationTests(unittest.TestCase):
+    def test_missing_owner_uses_classifier_page_number_boundaries(self):
+        for text, required in (("1991", True), ("• 12 •", False)):
+            with self.subTest(text=text):
+                result = ownership.validate_ownership(2, [block("p002b0001", text)], [])
+                self.assertEqual([i.issue_code for i in result.issues], ["missing_owner"] if required else [])
+
+    def test_layer_and_layout_apply_same_clip_boundary_to_both_text_kinds(self):
+        box = (10, 10, 60, 50)
+        component = ownership.PageComponent("c", "visual", ["v"], box, box, "deterministic")
+        clip = render_plan.RenderItem("original_image_clip", ["v"], box, component_id="c")
+        for kind in ("translated_text", "original_selectable_text"):
+            for height, overlaps in ((5, False), (6, False), (7, True)):
+                with self.subTest(kind=kind, height=height):
+                    text = render_plan.RenderItem(kind, ["b"], (10, 50-height, 60, 65))
+                    plan = render_plan.PageRenderPlan(2, items=[text, clip], components=[component])
+                    result = ownership.validate_render_layer_exclusivity(plan, plan.components)
+                    self.assertEqual([i.issue_code for i in result.issues],
+                                     ["text_over_visual_component"] if overlaps else [])
+                    self.assertEqual(bool(render_plan.validate_plan_layout(plan, (100, 100))), overlaps)
+
     def test_missing_owner_is_reported(self):
         result = ownership.validate_ownership(
             7,
@@ -467,7 +487,6 @@ class OwnershipBuilderTests(unittest.TestCase):
             blocks=blocks,
             classes=classes,
             visual_regions=[],
-            visual_covered_text_ids=set(),
             duplicate_ids=set(),
         )
         owner_by_id = ownership.component_by_source_id(components)
@@ -490,9 +509,8 @@ class OwnershipBuilderTests(unittest.TestCase):
             blocks=blocks,
             classes={"p015b0009": "body", "p015b0010": "body", "p015b0097": "body"},
             visual_regions=[
-                {"source_ids": ["p015b0009"], "bbox": (111.0, 65.0, 484.0, 402.0), "kind": "figure_region"}
+                {"source_ids": ["p015b0009", "p015b0010"], "bbox": (111.0, 65.0, 484.0, 402.0), "kind": "figure_region"}
             ],
-            visual_covered_text_ids={"p015b0010"},
             duplicate_ids=set(),
         )
 
@@ -514,7 +532,6 @@ class OwnershipBuilderTests(unittest.TestCase):
             blocks=blocks,
             classes={"p012b0002": "reference", "p012b0001": "body"},
             visual_regions=[],
-            visual_covered_text_ids=set(),
             duplicate_ids=set(),
         )
         owner_by_id = ownership.component_by_source_id(components)
@@ -530,7 +547,6 @@ class OwnershipBuilderTests(unittest.TestCase):
             blocks=blocks,
             classes={"p004b0008": "unknown"},
             visual_regions=[],
-            visual_covered_text_ids=set(),
             duplicate_ids=set(),
         )
 
@@ -558,7 +574,6 @@ class OwnershipTranslationFilterTests(unittest.TestCase):
                 "p020b0005": "unknown",
             },
             visual_regions=[{"source_ids": ["p020b0004"], "bbox": (150, 190, 250, 230)}],
-            visual_covered_text_ids=set(),
             duplicate_ids=set(),
         )
 

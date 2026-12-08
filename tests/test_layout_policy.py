@@ -53,7 +53,7 @@ class LayoutPolicyTests(unittest.TestCase):
 
     def test_role_split_allows_only_its_styles_and_still_checks_font(self):
         valid = self.item(role="embedded_heading", style="subheading", reason="changed explanation")
-        self.assertEqual(layout.text_item_style_issues(valid, {"body"}), [])
+        self.assertEqual(layout.validate_plan_style_policy(self.plan(valid)), [])
         self.assertTrue(layout.text_item_style_issues(replace(valid, font_size=1), {"body"}))
         self.assertTrue(layout.text_item_style_issues(self.item(role="embedded_heading", style="footer"), {"body"}))
         self.assertTrue(layout.text_item_style_issues(valid, {"reference"}))
@@ -132,6 +132,14 @@ class LayoutPolicyTests(unittest.TestCase):
                     with self.subTest(size=size, reason=reason, representation=type(representation).__name__):
                         self.assertEqual(not qa_visual.detect_style_issues(representation), valid)
 
+    def test_invalid_body_size_is_rejected_for_live_and_saved_plans(self):
+        for reason in ("", "fit_shrink", "source_adapted_font"):
+            plan = self.plan(self.item(size=1, reason=reason))
+            for candidate in (plan, render_plan.render_plan_from_json(render_plan.render_plan_to_json(plan))):
+                with self.subTest(reason=reason):
+                    self.assertTrue(qa_visual.detect_style_issues(candidate))
+                    self.assertTrue(layout.validate_plan_style_policy(candidate))
+
     def test_reference_and_footer_policy_do_not_read_reason(self):
         for reason in ("reference_original", "explanation edited"):
             item = self.item(style="reference", reason=reason)
@@ -198,7 +206,7 @@ class LayoutPolicyTests(unittest.TestCase):
                     protected.layout_role = role
                     if role == "callout":
                         protected.style_name = "heading"
-                        protected.font_size = layout.HEADING_FONT_SIZE
+                        protected.font_size = layout.DOCUMENT_STYLES["heading"].font_size
                     plan = self.plan(large)
                     plan.items.append(small)
                     plan.coverage.append(render_plan.CoverageSource("small", "body"))

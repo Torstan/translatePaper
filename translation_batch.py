@@ -191,7 +191,8 @@ def normalize_translation(text: str) -> str:
     return text
 
 
-def validate_translation_payload(payload, expected_ids: set[str]) -> dict[str, str]:
+def validate_text_items(payload, expected_ids: set[str], field: str, normalize: Callable[[str], str]) -> dict[str, str]:
+    """Require one nonempty text field per requested id before accepting model output."""
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         raise ValueError("expected an items array")
     result = {}
@@ -201,16 +202,20 @@ def validate_translation_payload(payload, expected_ids: set[str]) -> dict[str, s
         block_id = item["id"]
         if block_id in result:
             raise ValueError(f"duplicate id: {block_id}")
-        text = item.get("translation")
+        text = item.get(field)
         if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"empty or invalid translation: {block_id}")
-        result[block_id] = normalize_translation(text)
+            raise ValueError(f"empty or invalid {field.replace('_', ' ')}: {block_id}")
+        result[block_id] = normalize(text)
     if set(result) != expected_ids:
         raise ValueError(
             f"mismatched ids, missing={sorted(expected_ids - result.keys())[:5]}, "
             f"extra={sorted(result.keys() - expected_ids)[:5]}"
         )
     return result
+
+
+def validate_translation_payload(payload, expected_ids: set[str]) -> dict[str, str]:
+    return validate_text_items(payload, expected_ids, "translation", normalize_translation)
 
 
 def execute_translation_batch(

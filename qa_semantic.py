@@ -5,7 +5,7 @@ import re
 import textwrap
 from pathlib import Path
 
-from translation_batch import execute_json_task
+from translation_batch import execute_json_task, validate_text_items
 
 
 def normalize_english(text: str) -> str:
@@ -60,25 +60,7 @@ def make_prompt(batch):
 
 
 def validate_backtranslation_payload(payload, expected_ids: set[str]) -> dict[str, str]:
-    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
-        raise ValueError("expected an items array")
-    result = {}
-    for item in payload["items"]:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-            raise ValueError("expected a string item id")
-        block_id = item["id"]
-        if block_id in result:
-            raise ValueError(f"duplicate id: {block_id}")
-        text = item.get("back_translation")
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"empty or invalid back translation: {block_id}")
-        result[block_id] = text.strip()
-    if set(result) != expected_ids:
-        raise ValueError(
-            f"mismatched ids, missing={sorted(expected_ids - result.keys())[:5]}, "
-            f"extra={sorted(result.keys() - expected_ids)[:5]}"
-        )
-    return result
+    return validate_text_items(payload, expected_ids, "back_translation", str.strip)
 
 
 def run_backtranslation(

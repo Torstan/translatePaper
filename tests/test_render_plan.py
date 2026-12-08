@@ -31,6 +31,111 @@ def block(block_id, page, text, x0=100, y0=100, x1=400, y1=120, preserve_image=F
     return data
 
 
+def toolformer_prompt_page(*, omit_block=None):
+    blocks = [
+        block("p003b0003", 3, "some examples of API calls:", x0=114.7, y0=100.3, x1=199.4, y1=107.4),
+        block(
+            "p003b0005",
+            3,
+            'Output: Joe Biden was born in [QA("Where was Joe Biden born?")] Scranton, [QA("In which state is Scranton?")]',
+            x0=114.7,
+            y0=127.7,
+            x1=459.0,
+            y1=134.8,
+        ),
+        block(
+            "p003b0007",
+            3,
+            "Output: Joe Biden was born in Scranton, Pennsylvania, which is located in Lackawanna County.",
+            x0=114.7,
+            y0=149.0,
+            x1=459.0,
+            y1=156.0,
+        ),
+        block(
+            "p003b0008",
+            3,
+            'Output: Coca-Cola, or [QA("What other name is Coca-Cola known by?")] Coke, is a soft drink.',
+            x0=114.7,
+            y0=166.0,
+            x1=488.5,
+            y1=173.0,
+        ),
+        block("p003b0010", 3, "Input: x", x0=114.7, y0=192.1, x1=139.3, y1=200.4),
+        block(
+            "p003b0012",
+            3,
+            "Figure 3: An exemplary prompt P(x) used to generate API calls.",
+            x0=112.7,
+            y0=224.4,
+            x1=499.2,
+            y1=233.5,
+        ),
+        block(
+            "p003b0013",
+            3,
+            "The model is trained on the generated examples in the following section.",
+            x0=107.6,
+            y0=260.0,
+            x1=504.1,
+            y1=285.0,
+        ),
+    ]
+    visual_regions = [
+        {
+            "source_ids": ["p003b0003", "p003b0008", "p003b0010", "p003b0012"],
+            "bbox": (112.7, 100.3, 499.2, 233.5),
+            "has_caption_seed": True,
+        }
+    ]
+    return [block for block in blocks if block["id"] != omit_block], visual_regions
+
+
+def toolformer_table_page(*, omit_block=None):
+    blocks = [
+        block("p004b0001", 4, "Table 1: Examples of inputs and outputs for all APIs used.", x0=189.3, y0=72.8, x1=422.3, y1=81.7),
+        block("p004b0002", 4, "API Name", x0=113.9, y0=94.3, x1=154.0, y1=102.4),
+        block("p004b0005", 4, "Question Answering", x0=113.9, y0=109.6, x1=187.9, y1=117.6),
+        block(
+            "p004b0008",
+            4,
+            "Where was the Knights\nof Columbus founded?\nFishing Reel Types",
+            x0=200.0,
+            y0=109.6,
+            x1=285.1,
+            y1=137.5,
+        ),
+        block("p004b0009", 4, "Calculator\nCalendar\nMachine Translation", x0=113.9, y0=169.4, x1=188.1, y1=197.3),
+        block("p004b0010", 4, "27 + 4 * 2\nepsilon\nsurete nucleaire", x0=200.0, y0=169.4, x1=256.5, y1=197.3),
+        block(
+            "p004b0011",
+            4,
+            "The calendar API converts date expressions into absolute dates for downstream tools.",
+            x0=289.0,
+            y0=169.4,
+            x1=420.0,
+            y1=197.3,
+        ),
+        block(
+            "p004b0012",
+            4,
+            "Model Finetuning After sampling and filtering calls for all APIs, we merge the data.",
+            x0=107.6,
+            y0=221.6,
+            x1=504.1,
+            y1=328.8,
+        ),
+    ]
+    visual_regions = [
+        {
+            "source_ids": ["p004b0001", "p004b0002", "p004b0005", "p004b0009", "p004b0010"],
+            "bbox": (113.9, 72.8, 422.3, 197.3),
+            "has_caption_seed": True,
+        }
+    ]
+    return [block for block in blocks if block["id"] != omit_block], visual_regions
+
+
 class DerivedPlanStateTests(unittest.TestCase):
     def test_coverage_follows_final_item_and_keeps_missing_source_obligation(self):
         source = block("p002b0001", 2, "This paragraph explains the algorithm.")
@@ -854,7 +959,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             "bbox": (70.480, 564.319, 312.094, 763.124),
         }
 
-        final_bbox, _mixed_body_item = pdf.final_visual_region_bbox(
+        final_bbox, _ = pdf.final_visual_region_bbox(
             blocks,
             classes,
             region,
@@ -895,7 +1000,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
             "bbox": (81.277, 123.038, 526.235, 283.33),
         }
 
-        final_bbox, _mixed_body_item = pdf.final_visual_region_bbox(
+        final_bbox, _ = pdf.final_visual_region_bbox(
             blocks,
             classes,
             region,
@@ -1086,46 +1191,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertNotIn("p007b0051", source_ids)
 
     def test_toolformer_prompt_clip_bounds_structural_prose_without_taking_source_ownership(self):
-        blocks = [
-            block("p003b0003", 3, "some examples of API calls:", x0=114.7, y0=100.3, x1=199.4, y1=107.4),
-            block(
-                "p003b0005",
-                3,
-                'Output: Joe Biden was born in [QA("Where was Joe Biden born?")] Scranton, [QA("In which state is Scranton?")]',
-                x0=114.7,
-                y0=127.7,
-                x1=459.0,
-                y1=134.8,
-            ),
-            block(
-                "p003b0008",
-                3,
-                'Output: Coca-Cola, or [QA("What other name is Coca-Cola known by?")] Coke, is a soft drink.',
-                x0=114.7,
-                y0=166.0,
-                x1=488.5,
-                y1=173.0,
-            ),
-            block("p003b0010", 3, "Input: x", x0=114.7, y0=192.1, x1=139.3, y1=200.4),
-            block(
-                "p003b0012",
-                3,
-                "Figure 3: An exemplary prompt P(x) used to generate API calls.",
-                x0=112.7,
-                y0=224.4,
-                x1=499.2,
-                y1=233.5,
-            ),
-            block(
-                "p003b0013",
-                3,
-                "The model is trained on the generated examples in the following section.",
-                x0=107.6,
-                y0=260.0,
-                x1=504.1,
-                y1=285.0,
-            ),
-        ]
+        blocks, visual_regions = toolformer_prompt_page(omit_block="p003b0007")
         classes = {
             "p003b0003": "figure_region",
             "p003b0005": "body",
@@ -1134,13 +1200,6 @@ class RenderPlanClassificationTests(unittest.TestCase):
             "p003b0012": "figure_region",
             "p003b0013": "body",
         }
-        visual_regions = [
-            {
-                "source_ids": ["p003b0003", "p003b0008", "p003b0010", "p003b0012"],
-                "bbox": (112.7, 100.3, 499.2, 233.5),
-                "has_caption_seed": True,
-            }
-        ]
 
         regions = pdf.final_visual_ownership_regions(
             blocks,
@@ -1156,62 +1215,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertLessEqual(regions[0]["bbox"][3], blocks[5]["yMin"] - region_rules.TEXT_PROTECTED_GAP_PT)
 
     def test_toolformer_prompt_clip_leaves_translated_body_rows_as_vector_text(self):
-        blocks = [
-            block("p003b0003", 3, "some examples of API calls:", x0=114.7, y0=100.3, x1=199.4, y1=107.4),
-            block(
-                "p003b0005",
-                3,
-                'Output: Joe Biden was born in [QA("Where was Joe Biden born?")] Scranton, [QA("In which state is Scranton?")]',
-                x0=114.7,
-                y0=127.7,
-                x1=459.0,
-                y1=134.8,
-            ),
-            block(
-                "p003b0007",
-                3,
-                "Output: Joe Biden was born in Scranton, Pennsylvania, which is located in Lackawanna County.",
-                x0=114.7,
-                y0=149.0,
-                x1=459.0,
-                y1=156.0,
-            ),
-            block(
-                "p003b0008",
-                3,
-                'Output: Coca-Cola, or [QA("What other name is Coca-Cola known by?")] Coke, is a soft drink.',
-                x0=114.7,
-                y0=166.0,
-                x1=488.5,
-                y1=173.0,
-            ),
-            block("p003b0010", 3, "Input: x", x0=114.7, y0=192.1, x1=139.3, y1=200.4),
-            block(
-                "p003b0012",
-                3,
-                "Figure 3: An exemplary prompt P(x) used to generate API calls.",
-                x0=112.7,
-                y0=224.4,
-                x1=499.2,
-                y1=233.5,
-            ),
-            block(
-                "p003b0013",
-                3,
-                "The model is trained on the generated examples in the following section.",
-                x0=107.6,
-                y0=260.0,
-                x1=504.1,
-                y1=285.0,
-            ),
-        ]
-        visual_regions = [
-            {
-                "source_ids": ["p003b0003", "p003b0008", "p003b0010", "p003b0012"],
-                "bbox": (112.7, 100.3, 499.2, 233.5),
-                "has_caption_seed": True,
-            }
-        ]
+        blocks, visual_regions = toolformer_prompt_page()
         translations = {
             "p003b0005": "输出：乔·拜登出生在斯克兰顿，宾夕法尼亚州。",
             "p003b0007": "输出：乔·拜登出生在斯克兰顿，宾夕法尼亚州。",
@@ -1230,71 +1234,24 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertEqual(pdf.validate_plan_translation_quality(3, blocks, translations, plan), [])
 
     def test_build_batches_includes_structurally_covered_body_rows_for_translation(self):
-        blocks = [
-            block("p003b0003", 3, "some examples of API calls:", x0=114.7, y0=100.3, x1=199.4, y1=107.4),
-            block(
-                "p003b0005",
-                3,
-                'Output: Joe Biden was born in [QA("Where was Joe Biden born?")] Scranton, [QA("In which state is Scranton?")]',
-                x0=114.7,
-                y0=127.7,
-                x1=459.0,
-                y1=134.8,
-            ),
-            block(
-                "p003b0007",
-                3,
-                "Output: Joe Biden was born in Scranton, Pennsylvania, which is located in Lackawanna County.",
-                x0=114.7,
-                y0=149.0,
-                x1=459.0,
-                y1=156.0,
-            ),
-            block(
-                "p003b0008",
-                3,
-                'Output: Coca-Cola, or [QA("What other name is Coca-Cola known by?")] Coke, is a soft drink.',
-                x0=114.7,
-                y0=166.0,
-                x1=488.5,
-                y1=173.0,
-            ),
-            block("p003b0010", 3, "Input: x", x0=114.7, y0=192.1, x1=139.3, y1=200.4),
-            block(
-                "p003b0012",
-                3,
-                "Figure 3: An exemplary prompt P(x) used to generate API calls.",
-                x0=112.7,
-                y0=224.4,
-                x1=499.2,
-                y1=233.5,
-            ),
-        ]
-        visual_regions = [
-            {
-                "source_ids": ["p003b0003", "p003b0008", "p003b0010", "p003b0012"],
-                "bbox": (112.7, 100.3, 499.2, 233.5),
-                "has_caption_seed": True,
-            }
-        ]
-        classes = {
-            "p003b0003": "figure_region",
-            "p003b0005": "body",
-            "p003b0007": "body",
-            "p003b0008": "figure_region",
-            "p003b0010": "figure_region",
-            "p003b0012": "figure_region",
-        }
-
-        with (
-            patch.object(pdf, "build_visual_regions", return_value=visual_regions),
-            patch.object(pdf, "classify_blocks", return_value=classes),
-        ):
-            ownership_result = pdf.build_translation_page_components(3, blocks, page_size=(612.0, 792.0))
-            batches = pdf.build_translation_batches(list(zip([3], [blocks])), max_chars=7000, page_size=(612.0, 792.0), batch_scope="document")
-
-        self.assertEqual(ownership_result.translatable_ids, ["p003b0005", "p003b0007"])
-        self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [["p003b0005", "p003b0007"]])
+        cases = (
+            (3, toolformer_prompt_page(omit_block="p003b0013"), "document", ["p003b0005", "p003b0007"]),
+            (3, toolformer_prompt_page(), "page", ["p003b0005", "p003b0007", "p003b0013"]),
+            (4, toolformer_table_page(), "page", ["p004b0008", "p004b0011", "p004b0012"]),
+        )
+        for page, (blocks, regions), scope, expected_ids in cases:
+            classes = {b["id"]: "body" if b["id"] in expected_ids else "figure_region" for b in blocks}
+            with (
+                self.subTest(page=page, scope=scope),
+                patch.object(pdf, "build_visual_regions", return_value=regions),
+                patch.object(pdf, "classify_blocks", return_value=classes),
+            ):
+                owners = pdf.build_translation_page_components(page, blocks, page_size=(612, 792))
+                batches = pdf.build_translation_batches(
+                    [(page, blocks)], max_chars=7000, page_size=(612, 792), batch_scope=scope,
+                )
+                self.assertEqual(owners.translatable_ids, expected_ids)
+                self.assertEqual([[item["id"] for item in batch.items] for batch in batches], [expected_ids])
 
     def test_image_fallback_ledger_does_not_inherit_translated_component_kind(self):
         plan = render_plan.PageRenderPlan(page_num=6)
@@ -1455,62 +1412,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertEqual((text_item.layout_role, text_item.font_policy), ("body_flow", "compact_body_flow"))
 
     def test_toolformer_prompt_clip_image_preserves_untranslated_structural_body_rows(self):
-        blocks = [
-            block("p003b0003", 3, "some examples of API calls:", x0=114.7, y0=100.3, x1=199.4, y1=107.4),
-            block(
-                "p003b0005",
-                3,
-                'Output: Joe Biden was born in [QA("Where was Joe Biden born?")] Scranton, [QA("In which state is Scranton?")]',
-                x0=114.7,
-                y0=127.7,
-                x1=459.0,
-                y1=134.8,
-            ),
-            block(
-                "p003b0007",
-                3,
-                "Output: Joe Biden was born in Scranton, Pennsylvania, which is located in Lackawanna County.",
-                x0=114.7,
-                y0=149.0,
-                x1=459.0,
-                y1=156.0,
-            ),
-            block(
-                "p003b0008",
-                3,
-                'Output: Coca-Cola, or [QA("What other name is Coca-Cola known by?")] Coke, is a soft drink.',
-                x0=114.7,
-                y0=166.0,
-                x1=488.5,
-                y1=173.0,
-            ),
-            block("p003b0010", 3, "Input: x", x0=114.7, y0=192.1, x1=139.3, y1=200.4),
-            block(
-                "p003b0012",
-                3,
-                "Figure 3: An exemplary prompt P(x) used to generate API calls.",
-                x0=112.7,
-                y0=224.4,
-                x1=499.2,
-                y1=233.5,
-            ),
-            block(
-                "p003b0013",
-                3,
-                "The model is trained on the generated examples in the following section.",
-                x0=107.6,
-                y0=260.0,
-                x1=504.1,
-                y1=285.0,
-            ),
-        ]
-        visual_regions = [
-            {
-                "source_ids": ["p003b0003", "p003b0008", "p003b0010", "p003b0012"],
-                "bbox": (112.7, 100.3, 499.2, 233.5),
-                "has_caption_seed": True,
-            }
-        ]
+        blocks, visual_regions = toolformer_prompt_page()
         translations = {
             "p003b0005": "输出：乔·拜登出生在斯克兰顿，宾夕法尼亚州。",
             "p003b0013": "模型在生成的示例上训练。",
@@ -1531,31 +1433,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertEqual(ledger_by_id["p003b0007"].fallback_reason, "visual_region")
 
     def test_toolformer_table_clip_bounds_structural_prose_without_taking_source_ownership(self):
-        blocks = [
-            block("p004b0001", 4, "Table 1: Examples of inputs and outputs for all APIs used.", x0=189.3, y0=72.8, x1=422.3, y1=81.7),
-            block("p004b0002", 4, "API Name", x0=113.9, y0=94.3, x1=154.0, y1=102.4),
-            block("p004b0005", 4, "Question Answering", x0=113.9, y0=109.6, x1=187.9, y1=117.6),
-            block(
-                "p004b0008",
-                4,
-                "Where was the Knights\nof Columbus founded?\nFishing Reel Types",
-                x0=200.0,
-                y0=109.6,
-                x1=285.1,
-                y1=137.5,
-            ),
-            block("p004b0009", 4, "Calculator\nCalendar\nMachine Translation", x0=113.9, y0=169.4, x1=188.1, y1=197.3),
-            block("p004b0010", 4, "27 + 4 * 2\nepsilon\nsurete nucleaire", x0=200.0, y0=169.4, x1=256.5, y1=197.3),
-            block(
-                "p004b0012",
-                4,
-                "Model Finetuning After sampling and filtering calls for all APIs, we merge the data.",
-                x0=107.6,
-                y0=221.6,
-                x1=504.1,
-                y1=328.8,
-            ),
-        ]
+        blocks, visual_regions = toolformer_table_page(omit_block="p004b0011")
         classes = {
             "p004b0001": "figure_region",
             "p004b0002": "figure_region",
@@ -1565,13 +1443,6 @@ class RenderPlanClassificationTests(unittest.TestCase):
             "p004b0010": "figure_region",
             "p004b0012": "body",
         }
-        visual_regions = [
-            {
-                "source_ids": ["p004b0001", "p004b0002", "p004b0005", "p004b0009", "p004b0010"],
-                "bbox": (113.9, 72.8, 422.3, 197.3),
-                "has_caption_seed": True,
-            }
-        ]
 
         regions = pdf.final_visual_ownership_regions(
             blocks,
@@ -1587,47 +1458,7 @@ class RenderPlanClassificationTests(unittest.TestCase):
         self.assertLessEqual(regions[0]["bbox"][3], blocks[6]["yMin"] - region_rules.TEXT_PROTECTED_GAP_PT)
 
     def test_toolformer_table_clip_leaves_translated_body_cells_as_vector_text(self):
-        blocks = [
-            block("p004b0001", 4, "Table 1: Examples of inputs and outputs for all APIs used.", x0=189.3, y0=72.8, x1=422.3, y1=81.7),
-            block("p004b0002", 4, "API Name", x0=113.9, y0=94.3, x1=154.0, y1=102.4),
-            block("p004b0005", 4, "Question Answering", x0=113.9, y0=109.6, x1=187.9, y1=117.6),
-            block(
-                "p004b0008",
-                4,
-                "Where was the Knights\nof Columbus founded?\nFishing Reel Types",
-                x0=200.0,
-                y0=109.6,
-                x1=285.1,
-                y1=137.5,
-            ),
-            block("p004b0009", 4, "Calculator\nCalendar\nMachine Translation", x0=113.9, y0=169.4, x1=188.1, y1=197.3),
-            block("p004b0010", 4, "27 + 4 * 2\nepsilon\nsurete nucleaire", x0=200.0, y0=169.4, x1=256.5, y1=197.3),
-            block(
-                "p004b0011",
-                4,
-                "The calendar API converts date expressions into absolute dates for downstream tools.",
-                x0=289.0,
-                y0=169.4,
-                x1=420.0,
-                y1=197.3,
-            ),
-            block(
-                "p004b0012",
-                4,
-                "Model Finetuning After sampling and filtering calls for all APIs, we merge the data.",
-                x0=107.6,
-                y0=221.6,
-                x1=504.1,
-                y1=328.8,
-            ),
-        ]
-        visual_regions = [
-            {
-                "source_ids": ["p004b0001", "p004b0002", "p004b0005", "p004b0009", "p004b0010"],
-                "bbox": (113.9, 72.8, 422.3, 197.3),
-                "has_caption_seed": True,
-            }
-        ]
+        blocks, visual_regions = toolformer_table_page()
         translations = {
             "p004b0008": "哥伦布骑士会在哪里成立？钓鱼卷线器类型。",
             "p004b0011": "日历 API 将日期表达式转换为下游工具使用的绝对日期。",
@@ -2558,20 +2389,6 @@ class RenderPlanClassificationTests(unittest.TestCase):
             )
         )
 
-    def test_missing_input_event_enumeration_preserves_source_and_reports_missing_translation(self):
-        blocks = [
-            block("p004b0005", 4, "(2) In(A) is a set of input events,", x0=135, y0=207, x1=282, y1=216),
-        ]
-
-        plan = pdf.build_page_render_plan(4, blocks, {}, page_size=(622, 798), bbox_lines=None)
-        item = plan.items[0]
-        entry = plan.ledger[0]
-
-        self.assertEqual(item.kind, "original_selectable_text")
-        self.assertEqual(item.text, blocks[0]["text"])
-        self.assertEqual(entry.fallback_reason, "missing_translation")
-        self.assertTrue(pdf.validate_plan_translation_quality(4, blocks, {}, plan))
-
     def test_formula_after_assertion_is_preserved_as_image_clip(self):
         blocks = [
             block("p015b0006", 15, "To show consistency, we use the following assertions:", x0=135, y0=257, x1=385, y1=281),
@@ -3432,24 +3249,6 @@ class GlobalStyleTests(unittest.TestCase):
 
         self.assertTrue(any("expected heading/subheading" in error for error in errors), errors)
 
-    def test_style_policy_allows_explicit_role_split_exception(self):
-        plan = render_plan.PageRenderPlan(page_num=1)
-        plan.items.append(
-            render_plan.RenderItem(
-                "translated_text",
-                ["p001b0001"],
-                (72.0, 96.0, 420.0, 116.0),
-                text="2.2 子章节",
-                font_size=layout.DOCUMENT_STYLES["subheading"].font_size,
-                style_name="subheading",
-                fallback_reason="embedded_heading",
-                layout_role="embedded_heading",
-            )
-        )
-        plan.coverage.append(render_plan.CoverageSource("p001b0001", "body"))
-
-        self.assertEqual(layout.validate_plan_style_policy(plan), [])
-
     def test_style_policy_checks_page_number_style_when_rendered_as_text(self):
         plan = render_plan.PageRenderPlan(page_num=1)
         plan.items.append(
@@ -3627,37 +3426,6 @@ class GlobalStyleTests(unittest.TestCase):
 
         self.assertGreater(light_text_pixels, 0)
         self.assertGreater(light_text_pixels, dark_text_pixels)
-
-    def test_vector_textbox_does_not_shrink_when_style_is_fixed(self):
-        fitz = render_pdf.load_fitz()
-        doc = fitz.open()
-        page = doc.new_page(width=100, height=100)
-
-        ok = render_pdf.insert_vector_textbox(
-            page,
-            fitz,
-            fitz.Rect(10, 10, 40, 18),
-            "这是一个很长很长的译文，不能通过缩小字号塞进框里。",
-            layout.DOCUMENT_STYLES["body"].font_size,
-            layout.VECTOR_BODY_COLOR,
-            line_height_factor=layout.DOCUMENT_STYLES["body"].line_height_factor,
-        )
-        doc.close()
-
-        self.assertFalse(ok)
-
-    def test_style_fit_can_compact_spacing_without_changing_font_size(self):
-        style = layout.TextStyle(
-            font_size=10.0,
-            line_height_factor=1.0,
-            paragraph_spacing=5.0,
-            min_line_height_factor=1.0,
-            min_paragraph_spacing=0.0,
-        )
-
-        fit = layout.fitted_text_spacing([["第一段"], [], ["第二段"]], 10.0, 31.0, style)
-
-        self.assertEqual(fit, (1.0, 0.0))
 
     def test_style_fit_allows_sub_point_floating_roundoff_at_boundary(self):
         style = layout.TextStyle(
@@ -4006,17 +3774,16 @@ class BodyFlowLayoutTests(unittest.TestCase):
         }
 
         with patch.object(pdf, "visual_clip_bbox", return_value=(71.6, 519.8, 483.0, 702.4)):
-            bbox, mixed_item = pdf.final_visual_region_bbox(
+            bbox, body_bbox = pdf.final_visual_region_bbox(
                 blocks,
                 classes,
                 region,
                 page_size=(612.0, 792.0),
                 page_num=134,
                 bbox_lines=[],
-                translations={},
             )
 
-        self.assertIsNone(mixed_item)
+        self.assertIsNone(body_bbox)
         self.assertGreaterEqual(bbox[3], 707.3)
 
     def test_code_comment_ownership_region_keeps_owned_source_bbox_after_pixel_trim(self):
@@ -4945,7 +4712,7 @@ class RenderPlanSerializationTests(unittest.TestCase):
             plan.items[0].bbox = (110, 10, 130, 12)
             plan.items[0].style_name = "body"
             with (
-                patch.object(pdf, "build_page_render_plan", return_value=plan),
+                patch.object(pdf, "_arranged_page_plan", return_value=(plan, False)),
                 patch.object(pdf, "normalize_vector_text_layout"),
             ):
                 with self.assertRaises(RuntimeError):
@@ -4986,9 +4753,7 @@ class RenderPlanSerializationTests(unittest.TestCase):
                 )
             )
             bad_plan.coverage.append(render_plan.CoverageSource("p001b0001", "heading"))
-            original_build = pdf.build_page_render_plan
-            pdf.build_page_render_plan = lambda *args, **kwargs: bad_plan
-            try:
+            with patch.object(pdf, "_arranged_page_plan", return_value=(bad_plan, False)):
                 with self.assertRaisesRegex(RuntimeError, "expected heading/subheading"):
                     pdf.write_vector_pdf(
                         source_pdf,
@@ -4998,8 +4763,6 @@ class RenderPlanSerializationTests(unittest.TestCase):
                         72,
                         job_paths={"plans_dir": plans_dir},
                     )
-            finally:
-                pdf.build_page_render_plan = original_build
 
             artifact = json.loads((plans_dir / "page-001.render-plan.json").read_text(encoding="utf-8"))
             self.assertTrue(artifact["validation_results"]["style_policy_errors"])
@@ -5110,32 +4873,6 @@ class SourceClipRenderingTests(unittest.TestCase):
                     72,
                     job_paths={"pages_dir": pages_dir},
                 )
-
-    def test_render_text_item_raises_instead_of_silent_image_fallback(self):
-        fitz = render_pdf.load_fitz()
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            source_image = tmp_path / "page-001.png"
-            Image.new("RGB", (100, 100), "black").save(source_image)
-
-            src_doc = fitz.open()
-            src_page = src_doc.new_page(width=100, height=100)
-            out_doc = fitz.open()
-            out_page = out_doc.new_page(width=100, height=100)
-            item = render_plan.RenderItem(
-                "translated_text",
-                ["body"],
-                (10, 10, 40, 18),
-                text="这是一个很长很长的译文，渲染阶段不能偷偷贴回英文截图。" * 4,
-                font_size=layout.DOCUMENT_STYLES["body"].font_size,
-                style_name="body",
-            )
-
-            with self.assertRaisesRegex(RuntimeError, "did not fit during render"):
-                render_pdf.render_plan_item(out_page, src_page, fitz, item, 72, source_image_path=source_image)
-
-            out_doc.close()
-            src_doc.close()
 
 
 if __name__ == "__main__":

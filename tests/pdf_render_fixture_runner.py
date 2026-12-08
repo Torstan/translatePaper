@@ -3,37 +3,10 @@ import json
 from pathlib import Path
 
 import classify
+from geometry import bbox_area, bbox_overlap_area
 import render_plan
-import ownership
 from classify import mark_running_headers
 import pipeline as pdf
-
-
-def qa_plan_fixture(data: dict) -> render_plan.PageRenderPlan:
-    """Construct sparse QA test cases; malformed artifact tests use the real loader."""
-    validation = data.get("ownership_validation", {})
-    items = [render_plan.RenderItem(**{**item, "bbox": tuple(item["bbox"])})
-             for item in data.get("render_items", [])]
-    for region in data.get("protected_regions", []):
-        if not any(item.kind == "original_image_clip" and item.bbox == tuple(region["bbox"]) for item in items):
-            items.append(render_plan.RenderItem("original_image_clip", [], tuple(region["bbox"])))
-    return render_plan.PageRenderPlan(
-        page_num=data["page_num"],
-        items=items,
-        coverage=[render_plan.CoverageSource(entry["block_id"], entry["classification"],
-                                            entry.get("render_kind") == "skip_explicitly",
-                                            component_id=entry.get("component_id", ""),
-                                            component_kind=entry.get("component_kind", ""))
-                  for entry in data.get("coverage_ledger", [])],
-        page_size=data.get("page_size"), output_page_num=data.get("output_page_num"),
-        ownership_validation=ownership.OwnershipValidationResult([
-            ownership.OwnershipIssue(
-                issue.get("issue_code", ""), issue.get("severity", "error"), data["page_num"],
-                issue.get("message", ""), issue.get("source_ids", []), issue.get("component_ids", []),
-                [tuple(bbox) for bbox in issue.get("bboxes", [])],
-            ) for issue in validation.get("issues", validation.get("errors", []))
-        ]),
-    )
 
 
 @dataclass(frozen=True)
@@ -96,10 +69,6 @@ def iter_render_plan_fixtures(
             expected_plan=expected_plan,
             plan=plan,
         )
-
-
-def iter_wait_free_render_plan_fixtures(fixture_root: Path, *, page_size=(623, 801)):
-    yield from iter_render_plan_fixtures(fixture_root, "wait-free", page_size=page_size)
 
 
 def assert_render_plan_fixture(fixture: RenderPlanFixture) -> None:
@@ -475,23 +444,6 @@ def _ownership_components(plan_json: dict) -> list[dict]:
     return list(plan_json["components"])
 
 
-def _bbox_area(bbox) -> float:
-    x0, y0, x1, y1 = (float(value) for value in bbox)
-    return max(0.0, x1 - x0) * max(0.0, y1 - y0)
-
-
-def _bbox_overlap_area(left, right) -> float:
-    left = [float(value) for value in left]
-    right = [float(value) for value in right]
-    x0 = max(left[0], right[0])
-    y0 = max(left[1], right[1])
-    x1 = min(left[2], right[2])
-    y1 = min(left[3], right[3])
-    if x1 <= x0 or y1 <= y0:
-        return 0.0
-    return (x1 - x0) * (y1 - y0)
-
-
 def _assert_ownership_validation_ok(fixture: RenderPlanFixture, plan_json: dict, assertion: dict) -> None:
     validation = plan_json.get("ownership_validation") or {}
     errors = validation.get("errors")
@@ -554,7 +506,7 @@ def _assert_no_text_over_component(fixture: RenderPlanFixture, plan_json: dict, 
             continue
         if source_ids & set(item.get("source_ids", [])):
             continue
-        if _bbox_overlap_area(item["bbox"], component_bbox) > min(_bbox_area(item["bbox"]), _bbox_area(component_bbox)) * 0.05:
+        if bbox_overlap_area(item["bbox"], component_bbox) > min(bbox_area(item["bbox"]), bbox_area(component_bbox)) * 0.05:
             offenders.append(item.get("source_ids", []))
     if offenders:
         _fail(fixture, assertion, f"text items overlap component {sorted(source_ids)}: {offenders}")

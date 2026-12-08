@@ -87,6 +87,7 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
             result = pdf.write_vector_pdf(source, output, [(1, [block])], {}, 72)
             self.assertEqual([item.kind for item in result.plans[0].items],
                              ["original_image_clip", "original_selectable_text"])
+            self.assertEqual(qa_visual.detect_geometry_issues(result.plans[0], (200, 200)), [])
             with fitz.open(source) as doc:
                 source_pixels = doc[0].get_pixmap(clip=fitz.Rect(40, 50, 180, 90)).samples
             with fitz.open(output) as doc:
@@ -94,6 +95,14 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
                 self.assertIn("References", doc[0].get_text())
             self.assertGreater(sum(value < 100 for value in source_pixels), 0)
             self.assertGreater(sum(value < 100 for value in output_pixels), 0)
+
+            # Move the reference to a different part of the same background.
+            plan = result.plans[0]
+            plan.items[1].bbox = (30, 22, 160, 46)
+            self.assertTrue(render_plan.validate_plan_layout(plan, plan.page_size))
+            self.assertIn("text_protected_overlap", [
+                issue.category for issue in qa_visual.detect_geometry_issues(plan, plan.page_size)
+            ])
 
     def test_adjacent_independent_native_images_have_no_clip_warning(self):
         fitz = render_pdf.load_fitz()
@@ -294,8 +303,12 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
             style_name="body",
         )
 
-        with self.assertRaisesRegex(RuntimeError, "did not fit during render"):
-            render_pdf.render_plan_item(out_page, src_page, fitz, item, 72)
+        with tempfile.TemporaryDirectory() as tmp:
+            cached_page = Path(tmp) / "page-001.png"
+            Image.new("RGB", (100, 100), "black").save(cached_page)
+            for source_image in (None, cached_page):
+                with self.subTest(source_image=source_image), self.assertRaisesRegex(RuntimeError, "did not fit during render"):
+                    render_pdf.render_plan_item(out_page, src_page, fitz, item, 72, source_image_path=source_image)
 
         out_doc.close()
         src_doc.close()

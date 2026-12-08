@@ -1,6 +1,6 @@
 import json
-import math
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -8,11 +8,16 @@ from typing import Mapping
 from PIL import Image
 
 from classify import NORMAL_TRANSLATED_CLASSES, source_requires_chinese_translation
-from layout import document_style_hierarchy_errors, text_item_style_issues
-from render_plan import (PageRenderPlan, bbox_significantly_overlaps_protected,
-                         ledger_classifications, load_render_plan_artifact, text_boxes_significantly_overlap)
-from geometry import bbox_overlap_area as _bbox_overlap_area
-from geometry import subtract_bbox
+from geometry import (
+    bbox_area, bbox_contains, bbox_overlap_area, bbox_overlap_height, bbox_overlap_width,
+    bbox_union, block_bbox, clamped_expanded_bbox, page_to_pixel_crop_box, subtract_bbox,
+)
+from layout import BODY_FLOW_VISIBLE_GAP_WARN_PT, document_style_hierarchy_errors, text_item_style_issues
+from regions import dark_pixel_bbox
+from render_plan import (
+    TEXT_RENDER_KINDS, PageRenderPlan, ledger_classifications, load_render_plan_artifact,
+    overlapping_protected_items, text_boxes_significantly_overlap,
+)
 
 
 TOOL_ROOT = Path(__file__).resolve().parent
@@ -24,7 +29,6 @@ SEVERITY_ORDER = {
     "error": 2,
 }
 
-TEXT_RENDER_KINDS = {"translated_text", "original_selectable_text"}
 BODY_FLOW_TEXT_BARRIER_STYLES = {"title", "heading", "subheading"}
 MIN_BODY_FLOW_BARRIER_HEIGHT = 6.0
 
@@ -92,25 +96,15 @@ def load_fitz():
     return fitz
 
 
-def load_page_image(path: str | Path) -> Image.Image:
+def load_page_image(path: str | Path, mode: str = "RGB") -> Image.Image:
+    """Read the page into an independent image owned by the caller."""
     with Image.open(path) as image:
-        return image.convert("RGB")
+        return image.convert(mode)
 
 
-def _page_to_pixel_crop_box(image: Image.Image, bbox, page_size) -> tuple[int, int, int, int]:
-    page_width, page_height = page_size
-    if page_width <= 0 or page_height <= 0:
-        return (0, 0, 0, 0)
-
-    scale_x = image.width / page_width
-    scale_y = image.height / page_height
-    x0, y0, x1, y1 = bbox
-    return (
-        max(0, int(math.floor(x0 * scale_x))),
-        max(0, int(math.floor(y0 * scale_y))),
-        min(image.width, int(math.ceil(x1 * scale_x))),
-        min(image.height, int(math.ceil(y1 * scale_y))),
-    )
+def _grayscale_source(path, grayscale):
+    """Borrow a caller's decoded page or open a grayscale image for this check."""
+    return nullcontext(grayscale) if grayscale is not None else load_page_image(path, mode="L")
 
 
 def analyze_dark_pixels(
@@ -119,84 +113,21 @@ def analyze_dark_pixels(
     page_size,
     *,
     darkness_threshold: int = 245,
+    grayscale: Image.Image | None = None,
 ) -> DarkPixelAnalysis:
-    image = load_page_image(image_path).convert("L")
-    crop_box = _page_to_pixel_crop_box(image, bbox, page_size)
-    if crop_box[2] <= crop_box[0] or crop_box[3] <= crop_box[1]:
-        return DarkPixelAnalysis(
-            image_path=str(image_path),
-            bbox=tuple(float(value) for value in bbox),
-            crop_box=crop_box,
-            dark_pixel_count=0,
-            total_pixel_count=0,
-        )
-
-    crop = image.crop(crop_box)
-    dark_pixels = sum(1 for pixel in crop.getdata() if pixel < darkness_threshold)
-    return DarkPixelAnalysis(
-        image_path=str(image_path),
-        bbox=tuple(float(value) for value in bbox),
-        crop_box=crop_box,
-        dark_pixel_count=dark_pixels,
-        total_pixel_count=crop.width * crop.height,
-    )
-
-
-def _dark_pixel_bbox(
-    image_path: str | Path,
-    bbox,
-    page_size,
-    *,
-    darkness_threshold: int = 245,
-) -> tuple[float, float, float, float] | None:
-    image = load_page_image(image_path).convert("L")
-    crop_box = _page_to_pixel_crop_box(image, bbox, page_size)
-    if crop_box[2] <= crop_box[0] or crop_box[3] <= crop_box[1]:
-        return None
-
-    crop = image.crop(crop_box)
-    min_x = crop.width
-    min_y = crop.height
-    max_x = -1
-    max_y = -1
-    pixels = crop.load()
-    for y in range(crop.height):
-        for x in range(crop.width):
-            if pixels[x, y] >= darkness_threshold:
-                continue
-            min_x = min(min_x, x)
-            min_y = min(min_y, y)
-            max_x = max(max_x, x)
-            max_y = max(max_y, y)
-    if max_x < min_x or max_y < min_y:
-        return None
-
-    page_width, page_height = page_size
-    scale_x = image.width / page_width
-    scale_y = image.height / page_height
-    return (
-        (crop_box[0] + min_x) / scale_x,
-        (crop_box[1] + min_y) / scale_y,
-        (crop_box[0] + max_x + 1) / scale_x,
-        (crop_box[1] + max_y + 1) / scale_y,
-    )
+    """Count dark pixels in a page-coordinate crop. An optional decoded L image is borrowed."""
+    with _grayscale_source(image_path, grayscale) as image:
+        crop_box = page_to_pixel_crop_box(image.size, bbox, page_size)
+        total = dark = 0
+        if crop_box[2] > crop_box[0] and crop_box[3] > crop_box[1]:
+            crop = image.crop(crop_box)
+            total = crop.width * crop.height
+            dark = sum(count for value, count in enumerate(crop.histogram()) if value < darkness_threshold)
+    return DarkPixelAnalysis(str(image_path), _bbox_tuple(bbox), crop_box, dark, total)
 
 
 def _bbox_tuple(bbox) -> tuple[float, float, float, float]:
     return tuple(float(value) for value in bbox)
-
-
-def _bbox_area(bbox) -> float:
-    x0, y0, x1, y1 = bbox
-    return max(0.0, x1 - x0) * max(0.0, y1 - y0)
-
-
-def _bbox_overlap_height(left, right) -> float:
-    return max(0.0, min(left[3], right[3]) - max(left[1], right[1]))
-
-
-def _bbox_overlap_width(left, right) -> float:
-    return max(0.0, min(left[2], right[2]) - max(left[0], right[0]))
 
 
 def _ledger_by_block_id(plan) -> dict[str, object]:
@@ -221,33 +152,19 @@ def _classification_for_item(item, classifications_by_id: Mapping[str, str]) -> 
 def _block_bbox(block) -> tuple[float, float, float, float]:
     if "bbox" in block:
         return _bbox_tuple(block["bbox"])
-    return (
-        float(block["xMin"]),
-        float(block["yMin"]),
-        float(block["xMax"]),
-        float(block["yMax"]),
-    )
+    return _bbox_tuple(block_bbox(block))
 
 
 def _body_source_block_overcaptured(block_bbox, clip_bbox) -> bool:
-    area = _bbox_area(block_bbox)
-    return area > 0 and _bbox_overlap_area(block_bbox, clip_bbox) >= area * 0.35
-
-
-def _bbox_contains(inner, outer, *, tolerance: float = 1.5) -> bool:
-    return (
-        inner[0] >= outer[0] - tolerance
-        and inner[1] >= outer[1] - tolerance
-        and inner[2] <= outer[2] + tolerance
-        and inner[3] <= outer[3] + tolerance
-    )
+    area = bbox_area(block_bbox)
+    return area > 0 and bbox_overlap_area(block_bbox, clip_bbox) >= area * 0.35
 
 
 def _visual_source_block_undercaptured(block_bbox, clip_bbox) -> bool:
-    area = _bbox_area(block_bbox)
-    if area <= 0 or _bbox_contains(block_bbox, clip_bbox):
+    area = bbox_area(block_bbox)
+    if area <= 0 or bbox_contains(block_bbox, clip_bbox, tolerance=1.5):
         return False
-    return _bbox_overlap_area(block_bbox, clip_bbox) < area * 0.98
+    return bbox_overlap_area(block_bbox, clip_bbox) < area * 0.98
 
 
 def _clip_union_for_source_ids(items) -> dict[str, tuple[float, float, float, float]]:
@@ -258,34 +175,14 @@ def _clip_union_for_source_ids(items) -> dict[str, tuple[float, float, float, fl
         bbox = _bbox_tuple(item.bbox)
         for source_id in item.source_ids:
             boxes_by_id.setdefault(source_id, []).append(bbox)
-    return {
-        source_id: (
-            min(box[0] for box in boxes),
-            min(box[1] for box in boxes),
-            max(box[2] for box in boxes),
-            max(box[3] for box in boxes),
-        )
-        for source_id, boxes in boxes_by_id.items()
-        if boxes
-    }
+    return {source_id: bbox_union(boxes) for source_id, boxes in boxes_by_id.items()}
 
 
 def _translated_block_explains_dark_excess(dark_bbox, clip_bbox, blocks_by_id, ledger_by_id, source_ids) -> bool:
-    excess_boxes = []
-    if dark_bbox[0] < clip_bbox[0]:
-        excess_boxes.append((dark_bbox[0], dark_bbox[1], min(clip_bbox[0], dark_bbox[2]), dark_bbox[3]))
-    if dark_bbox[1] < clip_bbox[1]:
-        excess_boxes.append((dark_bbox[0], dark_bbox[1], dark_bbox[2], min(clip_bbox[1], dark_bbox[3])))
-    if dark_bbox[2] > clip_bbox[2]:
-        excess_boxes.append((max(clip_bbox[2], dark_bbox[0]), dark_bbox[1], dark_bbox[2], dark_bbox[3]))
-    if dark_bbox[3] > clip_bbox[3]:
-        excess_boxes.append((dark_bbox[0], max(clip_bbox[3], dark_bbox[1]), dark_bbox[2], dark_bbox[3]))
+    excess_boxes = _dark_excess_boxes(dark_bbox, clip_bbox)
     if not excess_boxes:
         return False
-    explained = 0
     for excess in excess_boxes:
-        if _bbox_area(excess) <= 0:
-            continue
         for block_id, block in blocks_by_id.items():
             if block_id in source_ids:
                 continue
@@ -295,20 +192,11 @@ def _translated_block_explains_dark_excess(dark_bbox, clip_bbox, blocks_by_id, l
             if not source_requires_chinese_translation(str(block.get("text", ""))):
                 continue
             block_box = _block_bbox(block)
-            if _bbox_overlap_area(excess, block_box) > 0:
-                explained += 1
+            if bbox_overlap_area(excess, block_box) > 0:
                 break
-    return explained == len([box for box in excess_boxes if _bbox_area(box) > 0])
-
-
-def _expanded_bbox(bbox, page_size, amount: float) -> tuple[float, float, float, float]:
-    width, height = page_size
-    return (
-        max(0.0, bbox[0] - amount),
-        max(0.0, bbox[1] - amount),
-        min(float(width), bbox[2] + amount),
-        min(float(height), bbox[3] + amount),
-    )
+        else:
+            return False
+    return True
 
 
 def _dedupe_protected_regions(regions: list[dict]) -> list[dict]:
@@ -365,34 +253,40 @@ def detect_blank_image_clips(
     page_size,
     *,
     darkness_threshold: int = 245,
+    grayscale: Image.Image | None = None,
 ) -> list[VisualQaIssue]:
+    """Report empty source crops. An optional decoded L image is borrowed for all clips."""
+    if not plan.protected_boxes:
+        return []
     page_num = plan.page_num
     issues = []
-    for item in plan.items:
-        if item.kind != "original_image_clip":
-            continue
-        bbox = tuple(float(value) for value in item.bbox)
-        analysis = analyze_dark_pixels(
-            source_image_path,
-            bbox,
-            page_size,
-            darkness_threshold=darkness_threshold,
-        )
-        if not analysis.is_blank:
-            continue
-        source_ids = [str(source_id) for source_id in item.source_ids]
-        issues.append(
-            VisualQaIssue(
-                category="blank_clip",
-                severity="error",
-                page_num=page_num,
-                message="blank source image clip",
-                source_ids=source_ids,
-                bbox=bbox,
-                render_kind="original_image_clip",
-                artifact_paths={"source_png": str(source_image_path)},
+    with _grayscale_source(source_image_path, grayscale) as grayscale:
+        for item in plan.items:
+            if item.kind != "original_image_clip":
+                continue
+            bbox = tuple(float(value) for value in item.bbox)
+            analysis = analyze_dark_pixels(
+                source_image_path,
+                bbox,
+                page_size,
+                darkness_threshold=darkness_threshold,
+                grayscale=grayscale,
             )
-        )
+            if not analysis.is_blank:
+                continue
+            source_ids = [str(source_id) for source_id in item.source_ids]
+            issues.append(
+                VisualQaIssue(
+                    category="blank_clip",
+                    severity="error",
+                    page_num=page_num,
+                    message="blank source image clip",
+                    source_ids=source_ids,
+                    bbox=bbox,
+                    render_kind="original_image_clip",
+                    artifact_paths={"source_png": str(source_image_path)},
+                )
+            )
     return issues
 
 
@@ -415,7 +309,7 @@ def _dark_excess_boxes(dark_bbox, clip_bbox) -> list[tuple[float, float, float, 
         excess_boxes.append((max(clip_bbox[2], dark_bbox[0]), dark_bbox[1], dark_bbox[2], dark_bbox[3]))
     if dark_bbox[3] > clip_bbox[3]:
         excess_boxes.append((dark_bbox[0], max(clip_bbox[3], dark_bbox[1]), dark_bbox[2], dark_bbox[3]))
-    return [box for box in excess_boxes if _bbox_area(box) > 0]
+    return [box for box in excess_boxes if bbox_area(box) > 0]
 
 
 COMPONENT_CLIP_MINOR_EDGE_BLEED_PT = 2.5
@@ -430,30 +324,23 @@ def _excess_box_max_outside_clip(excess_box, clip_bbox) -> float:
     )
 
 
-def _excess_box_falls_between_sibling_gap(excess_box, clip_bbox, item, item_index: int, items) -> bool:
-    siblings = [
-        _bbox_tuple(candidate.bbox)
-        for index, candidate in enumerate(items)
-        if index != item_index
-        and candidate.kind == "original_image_clip"
-        and _image_clip_items_are_siblings(item, candidate)
-    ]
+def _excess_box_falls_between_sibling_gap(excess_box, clip_bbox, siblings) -> bool:
     for sibling in siblings:
         if sibling[0] >= clip_bbox[2] and excess_box[2] > clip_bbox[2] and excess_box[0] < sibling[0]:
             gap = sibling[0] - clip_bbox[2]
-            if gap > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT and _bbox_overlap_height(excess_box, sibling) > 0:
+            if gap > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT and bbox_overlap_height(excess_box, sibling) > 0:
                 return True
         if sibling[2] <= clip_bbox[0] and excess_box[0] < clip_bbox[0] and excess_box[2] > sibling[2]:
             gap = clip_bbox[0] - sibling[2]
-            if gap > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT and _bbox_overlap_height(excess_box, sibling) > 0:
+            if gap > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT and bbox_overlap_height(excess_box, sibling) > 0:
                 return True
         if sibling[1] >= clip_bbox[3] and excess_box[3] > clip_bbox[3] and excess_box[1] < sibling[1]:
             gap = sibling[1] - clip_bbox[3]
-            if gap > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT and _bbox_overlap_width(excess_box, sibling) > 0:
+            if gap > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT and bbox_overlap_width(excess_box, sibling) > 0:
                 return True
         if sibling[3] <= clip_bbox[1] and excess_box[1] < clip_bbox[1] and excess_box[3] > sibling[3]:
             gap = clip_bbox[1] - sibling[3]
-            if gap > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT and _bbox_overlap_width(excess_box, sibling) > 0:
+            if gap > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT and bbox_overlap_width(excess_box, sibling) > 0:
                 return True
     return False
 
@@ -473,13 +360,14 @@ def _split_regions_explain_dark_excess(
     excess_boxes = _dark_excess_boxes(dark_bbox, clip_bbox)
     if not excess_boxes:
         return False
-    explanation_boxes = [
+    sibling_boxes = [
         _bbox_tuple(candidate.bbox)
         for index, candidate in enumerate(items)
         if index != item_index
         and candidate.kind == "original_image_clip"
         and _image_clip_items_are_siblings(item, candidate)
     ]
+    explanation_boxes = list(sibling_boxes)
     for block_id, block in blocks_by_id.items():
         if block_id in source_ids:
             continue
@@ -492,56 +380,16 @@ def _split_regions_explain_dark_excess(
     if not explanation_boxes:
         return False
     for box in excess_boxes:
-        area = _bbox_area(box)
-        if area <= 0:
-            continue
-        covered_area = sum(_bbox_overlap_area(box, explanation) for explanation in explanation_boxes)
+        area = bbox_area(box)
+        covered_area = sum(bbox_overlap_area(box, explanation) for explanation in explanation_boxes)
         if covered_area >= area * 0.85:
             continue
         if (
             _excess_box_max_outside_clip(box, clip_bbox) <= COMPONENT_CLIP_MINOR_EDGE_BLEED_PT
-            and not _excess_box_falls_between_sibling_gap(box, clip_bbox, item, item_index, items)
+            and not _excess_box_falls_between_sibling_gap(box, clip_bbox, sibling_boxes)
         ):
             continue
         return False
-    return True
-
-
-def _excess_box_is_adjacent_to_sibling(excess_box, clip_bbox, item, item_index: int, items) -> bool:
-    siblings = [
-        _bbox_tuple(candidate.bbox)
-        for index, candidate in enumerate(items)
-        if index != item_index
-        and candidate.kind == "original_image_clip"
-        and _image_clip_items_are_siblings(item, candidate)
-    ]
-    for sibling in siblings:
-        vertical_touch = _bbox_overlap_height(excess_box, sibling) > 0
-        horizontal_touch = _bbox_overlap_width(excess_box, sibling) > 0
-        if sibling[0] >= clip_bbox[2] and excess_box[2] > clip_bbox[2] and excess_box[2] >= sibling[0] - COMPONENT_CLIP_MINOR_EDGE_BLEED_PT:
-            return vertical_touch
-        if sibling[2] <= clip_bbox[0] and excess_box[0] < clip_bbox[0] and excess_box[0] <= sibling[2] + COMPONENT_CLIP_MINOR_EDGE_BLEED_PT:
-            return vertical_touch
-        if sibling[1] >= clip_bbox[3] and excess_box[3] > clip_bbox[3] and excess_box[3] >= sibling[1] - COMPONENT_CLIP_MINOR_EDGE_BLEED_PT:
-            return horizontal_touch
-        if sibling[3] <= clip_bbox[1] and excess_box[1] < clip_bbox[1] and excess_box[1] <= sibling[3] + COMPONENT_CLIP_MINOR_EDGE_BLEED_PT:
-            return horizontal_touch
-    return False
-
-
-def _minor_component_edge_bleed_explains_dark_excess(dark_bbox, clip_bbox, item, item_index: int, items) -> bool:
-    if not str(item.component_id or ""):
-        return False
-    excess_boxes = _dark_excess_boxes(dark_bbox, clip_bbox)
-    if not excess_boxes:
-        return False
-    for box in excess_boxes:
-        if _excess_box_falls_between_sibling_gap(box, clip_bbox, item, item_index, items):
-            return False
-        if _excess_box_max_outside_clip(box, clip_bbox) > COMPONENT_CLIP_MINOR_EDGE_BLEED_PT:
-            return False
-        if not _excess_box_is_adjacent_to_sibling(box, clip_bbox, item, item_index, items):
-            return False
     return True
 
 
@@ -562,7 +410,7 @@ def _image_clip_items_are_siblings(left, right) -> bool:
 
 
 def _planned_image_clips_explain_dark_excess(
-    dark_bbox, clip_bbox, item_index: int, items, *, source_image_path, page_size, darkness_threshold,
+    dark_bbox, clip_bbox, item_index: int, items, *, grayscale, page_size, darkness_threshold,
 ) -> bool:
     excess_boxes = _dark_excess_boxes(dark_bbox, clip_bbox)
     if not excess_boxes:
@@ -581,7 +429,7 @@ def _planned_image_clips_explain_dark_excess(
     remaining = excess_boxes
     for other_clip in other_clip_boxes:
         remaining = [piece for box in remaining for piece in subtract_bbox(box, other_clip)]
-    return all(_dark_pixel_bbox(source_image_path, box, page_size,
+    return all(dark_pixel_bbox(grayscale, box, page_size,
                                darkness_threshold=darkness_threshold) is None for box in remaining)
 
 
@@ -594,7 +442,11 @@ def detect_image_clip_boundary_issues(
     search_margin: float = 2.0,
     edge_tolerance: float = 1.0,
     darkness_threshold: int = 245,
+    grayscale: Image.Image | None = None,
 ) -> list[VisualQaIssue]:
+    """Check clip boundaries and ownership using one decoded L image for the page."""
+    if not plan.protected_boxes:
+        return []
     page_num = plan.page_num
     issues = []
     items = plan.items
@@ -626,105 +478,100 @@ def detect_image_clip_boundary_issues(
         and str(entry.render_kind or "") == "original_image_clip"
     }
     clip_union_by_source_id = _clip_union_for_source_ids(items)
-    for item_index, item in enumerate(items):
-        if item.kind != "original_image_clip":
-            continue
-        clip_bbox = _bbox_tuple(item.bbox)
-        search_bbox = _expanded_bbox(clip_bbox, page_size, search_margin)
-        dark_bbox = _dark_pixel_bbox(
-            source_image_path,
-            search_bbox,
-            page_size,
-            darkness_threshold=darkness_threshold,
-        )
-        source_ids = item.source_ids
-        if dark_bbox is not None and _dark_bbox_exceeds_clip_edge(dark_bbox, clip_bbox, edge_tolerance):
-            if not _planned_image_clips_explain_dark_excess(
-                dark_bbox,
-                clip_bbox,
-                item_index,
-                items,
-                source_image_path=source_image_path,
-                page_size=page_size,
+    with _grayscale_source(source_image_path, grayscale) as grayscale:
+        for item_index, item in enumerate(items):
+            if item.kind != "original_image_clip":
+                continue
+            clip_bbox = _bbox_tuple(item.bbox)
+            search_bbox = clamped_expanded_bbox(clip_bbox, page_size, search_margin, search_margin)
+            dark_bbox = dark_pixel_bbox(
+                grayscale,
+                search_bbox,
+                page_size,
                 darkness_threshold=darkness_threshold,
-            ) and not _minor_component_edge_bleed_explains_dark_excess(
-                dark_bbox,
-                clip_bbox,
-                item,
-                item_index,
-                items,
-            ) and not _split_regions_explain_dark_excess(
-                dark_bbox,
-                clip_bbox,
-                item,
-                item_index,
-                items,
-                blocks_by_id,
-                ledger_by_id,
-                set(source_ids),
-            ) and not _translated_block_explains_dark_excess(
-                dark_bbox,
-                clip_bbox,
-                blocks_by_id,
-                ledger_by_id,
-                set(source_ids),
-            ):
+            )
+            source_ids = item.source_ids
+            if dark_bbox is not None and _dark_bbox_exceeds_clip_edge(dark_bbox, clip_bbox, edge_tolerance):
+                if not _planned_image_clips_explain_dark_excess(
+                    dark_bbox,
+                    clip_bbox,
+                    item_index,
+                    items,
+                    grayscale=grayscale,
+                    page_size=page_size,
+                    darkness_threshold=darkness_threshold,
+                ) and not _split_regions_explain_dark_excess(
+                    dark_bbox,
+                    clip_bbox,
+                    item,
+                    item_index,
+                    items,
+                    blocks_by_id,
+                    ledger_by_id,
+                    set(source_ids),
+                ) and not _translated_block_explains_dark_excess(
+                    dark_bbox,
+                    clip_bbox,
+                    blocks_by_id,
+                    ledger_by_id,
+                    set(source_ids),
+                ):
+                    issues.append(
+                        VisualQaIssue(
+                            category="clipped_content",
+                            severity="error",
+                            page_num=page_num,
+                            message="dark source content touches image clip boundary",
+                            source_ids=source_ids,
+                            bbox=clip_bbox,
+                            render_kind="original_image_clip",
+                            artifact_paths={"source_png": str(source_image_path)},
+                        )
+                    )
+
+            for source_id in sorted(set(source_ids) & visual_ledger_ids):
+                block = blocks_by_id.get(source_id)
+                if block is None:
+                    continue
+                undercapture_bbox = _block_bbox(block)
+                source_clip_bbox = clip_union_by_source_id.get(source_id, clip_bbox)
+                if not _visual_source_block_undercaptured(undercapture_bbox, source_clip_bbox):
+                    continue
                 issues.append(
                     VisualQaIssue(
-                        category="clipped_content",
+                        category="visual_undercapture",
                         severity="error",
                         page_num=page_num,
-                        message="dark source content touches image clip boundary",
-                        source_ids=source_ids,
-                        bbox=clip_bbox,
+                        message="image clip does not cover visual-owned source block",
+                        source_ids=[source_id],
+                        bbox=undercapture_bbox,
                         render_kind="original_image_clip",
                         artifact_paths={"source_png": str(source_image_path)},
                     )
                 )
 
-        for source_id in sorted(set(source_ids) & visual_ledger_ids):
-            block = blocks_by_id.get(source_id)
-            if block is None:
-                continue
-            undercapture_bbox = _block_bbox(block)
-            source_clip_bbox = clip_union_by_source_id.get(source_id, clip_bbox)
-            if not _visual_source_block_undercaptured(undercapture_bbox, source_clip_bbox):
-                continue
-            issues.append(
-                VisualQaIssue(
-                    category="visual_undercapture",
-                    severity="error",
-                    page_num=page_num,
-                    message="image clip does not cover visual-owned source block",
-                    source_ids=[source_id],
-                    bbox=undercapture_bbox,
-                    render_kind="original_image_clip",
-                    artifact_paths={"source_png": str(source_image_path)},
+            for source_id in sorted(body_block_ids):
+                block = blocks_by_id.get(source_id)
+                if block is None:
+                    if source_id not in source_ids:
+                        continue
+                    overcapture_bbox = clip_bbox
+                else:
+                    overcapture_bbox = _block_bbox(block)
+                    if not _body_source_block_overcaptured(overcapture_bbox, clip_bbox):
+                        continue
+                issues.append(
+                    VisualQaIssue(
+                        category="region_overcapture",
+                        severity="error",
+                        page_num=page_num,
+                        message="image clip captures translated-body source block",
+                        source_ids=[source_id],
+                        bbox=overcapture_bbox,
+                        render_kind="original_image_clip",
+                        artifact_paths={"source_png": str(source_image_path)},
+                    )
                 )
-            )
-
-        for source_id in sorted(body_block_ids):
-            block = blocks_by_id.get(source_id)
-            if block is None:
-                if source_id not in source_ids:
-                    continue
-                overcapture_bbox = clip_bbox
-            else:
-                overcapture_bbox = _block_bbox(block)
-                if not _body_source_block_overcaptured(overcapture_bbox, clip_bbox):
-                    continue
-            issues.append(
-                VisualQaIssue(
-                    category="region_overcapture",
-                    severity="error",
-                    page_num=page_num,
-                    message="image clip captures translated-body source block",
-                    source_ids=[source_id],
-                    bbox=overcapture_bbox,
-                    render_kind="original_image_clip",
-                    artifact_paths={"source_png": str(source_image_path)},
-                )
-            )
     return issues
 
 
@@ -743,19 +590,11 @@ def detect_geometry_issues(
         for item in items
         if item.kind == "original_image_clip"
     ]
-    protected_regions = [
-        {
-            "source_ids": item.source_ids,
-            "bbox": _bbox_tuple(item.bbox),
-        }
-        for item in protected_items
-    ]
-    protected_regions = _dedupe_protected_regions(protected_regions)
     text_items = [
         item
         for item in items
-        if item.kind in {"translated_text", "original_selectable_text"}
-        and _bbox_area(_bbox_tuple(item.bbox)) > 0
+        if item.kind in TEXT_RENDER_KINDS
+        and bbox_area(_bbox_tuple(item.bbox)) > 0
     ]
 
     for item in items:
@@ -780,10 +619,9 @@ def detect_geometry_issues(
 
     for item in text_items:
         item_bbox = _bbox_tuple(item.bbox)
-        for protected_region in protected_regions:
-            protected_bbox = protected_region["bbox"]
-            if not bbox_significantly_overlaps_protected(item_bbox, protected_bbox):
-                continue
+        regions = [{"bbox": image.bbox, "source_ids": image.source_ids}
+                   for image in overlapping_protected_items(item, protected_items, plan.components)]
+        for protected_region in _dedupe_protected_regions(regions):
             protected_source_ids = protected_region["source_ids"]
             issues.append(
                 VisualQaIssue(
@@ -815,12 +653,7 @@ def detect_geometry_issues(
                     page_num=page_num,
                     message="text overlaps unrelated text",
                     source_ids=left_ids + right_ids,
-                    bbox=(
-                        min(left_bbox[0], right_bbox[0]),
-                        min(left_bbox[1], right_bbox[1]),
-                        max(left_bbox[2], right_bbox[2]),
-                        max(left_bbox[3], right_bbox[3]),
-                    ),
+                    bbox=bbox_union((left_bbox, right_bbox)),
                     render_kind="text",
                 )
             )
@@ -856,19 +689,9 @@ def _is_body_flow_text_item(item, classifications_by_id: Mapping[str, str]) -> b
 
 
 def _same_body_flow_column(left_bbox, right_bbox) -> bool:
-    overlap = max(0.0, min(left_bbox[2], right_bbox[2]) - max(left_bbox[0], right_bbox[0]))
+    overlap = bbox_overlap_width(left_bbox, right_bbox)
     min_width = min(max(0.0, left_bbox[2] - left_bbox[0]), max(0.0, right_bbox[2] - right_bbox[0]))
     return min_width > 0 and overlap >= min_width * 0.55
-
-
-def _bbox_union(bboxes) -> tuple[float, float, float, float]:
-    normalized = [_bbox_tuple(bbox) for bbox in bboxes]
-    return (
-        min(bbox[0] for bbox in normalized),
-        min(bbox[1] for bbox in normalized),
-        max(bbox[2] for bbox in normalized),
-        max(bbox[3] for bbox in normalized),
-    )
 
 
 def _body_flow_lanes(body_items) -> list[list]:
@@ -892,25 +715,15 @@ def _body_flow_lanes(body_items) -> list[list]:
             lane_boxes.append(item_bbox)
             continue
         lanes[target_idx].append(item)
-        lane_boxes[target_idx] = _bbox_union([lane_boxes[target_idx], item_bbox])
+        lane_boxes[target_idx] = bbox_union([lane_boxes[target_idx], item_bbox])
     return [
         sorted(lane, key=lambda candidate: _bbox_tuple(candidate.bbox)[1])
         for lane in lanes
     ]
 
 
-def _body_flow_gap_overlap_height(candidate_bbox, gap_bbox) -> float:
-    return max(
-        0.0,
-        min(candidate_bbox[3], gap_bbox[3]) - max(candidate_bbox[1], gap_bbox[1]),
-    )
-
-
 def _bbox_blocks_body_flow_gap(candidate_bbox, gap_bbox) -> bool:
-    vertical_overlap = max(
-        0.0,
-        _body_flow_gap_overlap_height(candidate_bbox, gap_bbox),
-    )
+    vertical_overlap = bbox_overlap_height(candidate_bbox, gap_bbox)
     return (
         vertical_overlap >= MIN_BODY_FLOW_BARRIER_HEIGHT
         and _same_body_flow_column(gap_bbox, candidate_bbox)
@@ -921,7 +734,7 @@ def _item_blocks_body_flow_gap(item, left, right, gap_bbox, classifications_by_i
     if item is left or item is right:
         return False
     candidate_bbox = _bbox_tuple(item.bbox)
-    if _bbox_area(candidate_bbox) <= 0 or not _bbox_blocks_body_flow_gap(candidate_bbox, gap_bbox):
+    if bbox_area(candidate_bbox) <= 0 or not _bbox_blocks_body_flow_gap(candidate_bbox, gap_bbox):
         return False
     kind = item.kind
     if kind == "original_image_clip":
@@ -947,7 +760,7 @@ def detect_body_flow_whitespace_issues(
     plan: PageRenderPlan,
     *,
     strict: bool = False,
-    visible_gap_threshold: float = 32.0,
+    visible_gap_threshold: float = BODY_FLOW_VISIBLE_GAP_WARN_PT,
 ) -> list[VisualQaIssue]:
     page_num = plan.page_num
     severity = "error" if strict else "warning"
@@ -1157,7 +970,6 @@ def generate_visual_qa_report(
     source_blocks_by_page: Mapping[int | str, list[dict]] | None = None,
     page_size=None,
     strict_body_flow: bool = False,
-    issues: list[VisualQaIssue] | None = None,
     dpi: int = 150,
 ) -> VisualQaReport:
     normalized_plan_paths = sorted(Path(path) for path in plan_artifact_paths)
@@ -1182,7 +994,7 @@ def generate_visual_qa_report(
             page_num = int(path.stem.split("-")[-1])
             png_paths[page_num] = path
 
-    report_issues = list(issues or [])
+    report_issues = []
     normalized_source_png_paths = {
         int(page_num): Path(path)
         for page_num, path in (source_png_paths or {}).items()
@@ -1194,30 +1006,23 @@ def generate_visual_qa_report(
     for plan in loaded_plans:
         page_num = plan.page_num
         report_issues.extend(detect_ownership_issues(plan))
-
-    for plan in loaded_plans:
         plan_page_size = plan.page_size or page_size
-        if plan_page_size is not None:
-            page_num = plan.page_num
-            report_issues.extend(detect_geometry_issues(plan, plan_page_size))
-            report_issues.extend(detect_style_issues(plan))
-            report_issues.extend(
-                detect_body_flow_whitespace_issues(plan, strict=strict_body_flow)
-            )
-            source_png = normalized_source_png_paths.get(page_num)
-            if source_png is None:
-                continue
-            report_issues.extend(
-                detect_blank_image_clips(plan, source_png, plan_page_size)
-            )
-            report_issues.extend(
-                detect_image_clip_boundary_issues(
-                    plan,
-                    source_png,
-                    plan_page_size,
-                    source_blocks=normalized_source_blocks.get(page_num, []),
-                )
-            )
+        if plan_page_size is None:
+            continue
+        report_issues.extend(detect_geometry_issues(plan, plan_page_size))
+        report_issues.extend(detect_style_issues(plan))
+        report_issues.extend(
+            detect_body_flow_whitespace_issues(plan, strict=strict_body_flow)
+        )
+        source_png = normalized_source_png_paths.get(page_num)
+        if source_png is None or not plan.protected_boxes:
+            continue
+        with load_page_image(source_png, mode="L") as grayscale:
+            report_issues.extend(detect_blank_image_clips(plan, source_png, plan_page_size, grayscale=grayscale))
+            report_issues.extend(detect_image_clip_boundary_issues(
+                plan, source_png, plan_page_size, grayscale=grayscale,
+                source_blocks=normalized_source_blocks.get(page_num, []),
+            ))
 
     return write_visual_qa_report(
         report_issues,

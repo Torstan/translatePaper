@@ -28,11 +28,10 @@ tests, fixtures in this project.
 
 ## Translation Architecture Boundaries
 
-The A–H flow in
-[the module-boundaries design](docs/superpowers/specs/2026-10-04-translation-module-boundaries-design.md)
-describes responsibilities, not required Python files or public stage APIs.
-Apply these boundaries when changing the translation pipeline; the design also
-records current gaps and unresolved QA policy.
+See the [architecture overview](architecture.html), the [CLI and pipeline
+contracts](README.md#requirements) and the [shared validation decision](DECISIONS.md).
+The single-PDF and directory CLIs call `pipeline.translate_document`.
+The following boundaries apply to both entry points.
 
 - Source analysis owns content roles, component ownership, source identity,
   reading relationships, source regions, and per-page dimensions. Translation
@@ -93,33 +92,18 @@ records current gaps and unresolved QA policy.
 
 ## Required Verification Before Commit
 
-Run the full regression suite before committing code changes:
+Run the complete discovered suite and compile production and test modules. The
+vendored native extensions on macOS require CPython 3.12.
 
 ```bash
-PYTHONPYCACHEPREFIX=~/tmp/translatePaper_pycache python3 -m unittest \
-  tests.test_qa_semantic tests.test_render_pdf tests.test_layout \
-  tests.test_regions tests.test_render_plan tests.test_waitfree_regression \
-  tests.test_pdf_render_fixtures tests.test_pdf_render_fixture_layout \
-  tests.test_translate_pdf_parallel tests.test_qa_visual \
-  tests.test_translation_batch tests.test_document_pipeline \
-  tests.test_final_render_plan tests.test_layout_policy -v
+PYTHONPATH=vendor PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache \
+  python3.12 -m unittest discover -s tests -p "test_*.py" -v
+PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache \
+  python3.12 -m py_compile *.py tests/*.py
 ```
 
-Run Python compilation checks for touched Python modules and tests:
-
-```bash
-PYTHONPYCACHEPREFIX=~/tmp/translatePaper_pycache python3 -m py_compile \
-  qa_semantic.py backtranslate_check.py render_pdf.py layout.py regions.py \
-  classify.py render_plan.py qa_visual.py pipeline.py translation_batch.py \
-  translate_pdf_via_codex.py \
-  translate_pdf_parallel.py tests/test_qa_semantic.py tests/test_render_pdf.py \
-  tests/test_layout.py tests/test_regions.py tests/test_render_plan.py \
-  tests/test_waitfree_regression.py tests/test_pdf_render_fixtures.py \
-  tests/test_pdf_render_fixture_layout.py tests/test_translate_pdf_parallel.py \
-  tests/test_qa_visual.py tests/pdf_render_fixture_runner.py \
-  tests/test_translation_batch.py tests/test_document_pipeline.py \
-  tests/test_final_render_plan.py tests/test_layout_policy.py ownership.py
-```
+The local Wait-Free cache suite skips when its source files are absent. The
+seven tracked fixture pages run independently of that cache.
 
 For rendering or visual-QA changes, run at least one deterministic sample or
 fixture path that writes render plans and visual-QA reports. Inspect the report

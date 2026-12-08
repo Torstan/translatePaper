@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+import classify
 import layout
 import pipeline
 import render_plan
@@ -77,7 +78,79 @@ class SourceContractTests(unittest.TestCase):
         self.assertTrue(pipeline.validate_footer_consistency(plans))
 
 
+class SourceHeaderTests(unittest.TestCase):
+    def block(self, text, y=180):
+        return {"id": "b", "page": 2, "text": text,
+                "xMin": 20, "xMax": 300, "yMin": y, "yMax": y + 44}
+
+    def test_body_mentions_of_paper_title_and_author_are_preserved(self):
+        for text in ("Wait-free synchronization is useful.",
+                     "Maurice Herlihy proposed this algorithm.",
+                     "Wait-Free Synchronization\nis discussed here."):
+            with self.subTest(text=text):
+                block = self.block(text)
+                self.assertEqual(pipeline.source_boundary_text_for_block(block), text)
+                self.assertEqual(pipeline.clean_render_text(block, text), text)
+        block = self.block("Wait-free synchronization ensures progress.")
+        self.assertEqual(pipeline.clean_render_text(block, "无等待同步能够保证进展。"),
+                         "无等待同步能够保证进展。")
+
+    def test_margin_header_classification_is_independent_of_paper_title(self):
+        for title in ("Wait-Free Synchronization", "Concurrent Data Structures"):
+            with self.subTest(title=title):
+                block = self.block(title + "\nof operations. The next sentence.", y=46)
+                other = {**block, "id": "other", "page": 3}
+                block = classify.mark_running_headers([(2, [block]), (3, [other])])[0][1][0]
+                self.assertEqual(pipeline.source_boundary_text_for_block(block),
+                                 "of operations. The next sentence.")
+                self.assertEqual(pipeline.clean_render_text(block, title + "\n操作。下一句。"),
+                                 "操作。下一句。")
+                translations = {"b": title + "\n操作。下一句。"}
+                final = pipeline.finalize_translations([(2, [block])], translations)
+                self.assertEqual(pipeline.translation_for_block(block, final),
+                                 "操作。下一句。")
+
+    def test_margin_body_subject_is_not_a_header_without_separation_or_repetition(self):
+        for subject in ("Leslie Lamport", "Concurrent Data Structures"):
+            with self.subTest(subject=subject):
+                source = subject + "\nintroduced this algorithm."
+                block = self.block(source, y=46)
+                translation = subject + "\n提出了这个算法。"
+                for rows in ([], [
+                    {"bbox": (20, 46, 200, 56), "text": subject},
+                    {"bbox": (20, 58, 280, 68), "text": "introduced this algorithm."},
+                ]):
+                    marked = classify.mark_running_headers([(2, [block])], {2: rows})[0][1][0]
+                    self.assertEqual(pipeline.source_boundary_text_for_block(marked), source)
+                    self.assertIn(subject, pipeline.translation_for_block(marked, {"b": translation}))
+
+    def test_header_cleanup_preserves_unmatched_translation_lines(self):
+        block = {**self.block("Concurrent Data Structures\nThe algorithm protects every operation.", y=46),
+                 "running_header": "Concurrent Data Structures"}
+        text = "算法保护每一个操作，\n并保证所有线程都能够继续运行。"
+        final = pipeline.finalize_translations([(2, [block])], {"b": text})
+        self.assertEqual(pipeline.translation_for_block(block, final),
+                         "算法保护每一个操作，并保证所有线程都能够继续运行。")
+
+
 class TextContractTests(unittest.TestCase):
+    def test_header_diagnostic_requires_evidence_from_the_items_source(self):
+        name = "Maurice Herlihy"
+        marked = dict(body("a", name + "\nAn algorithm."), running_header=name)
+        ordinary = body("b", name + " proposed an algorithm.")
+        item = render_plan.RenderItem("translated_text", ["b"], (10, 20, 110, 40),
+                                      text=ordinary["text"], style_name="body")
+        plan = render_plan.PageRenderPlan(2, items=[item])
+
+        def header_errors():
+            return [e for e in pipeline.validate_plan_quality(2, [marked, ordinary], {}, plan)
+                    if "running header" in e]
+
+        self.assertEqual(header_errors(), [])
+        item.source_ids = ["a"]
+        item.text = name + "\n算法说明。"
+        self.assertTrue(header_errors())
+
     def test_ordinary_text_keeps_visual_like_prefix_in_final_translation(self):
         source = body("a", "max(x,y)\nThis paragraph explains the algorithm in detail.")
         final = pipeline.finalize_translations([(2, [source])], {"a": "max(x,y)\n证明：成立。"})
@@ -124,7 +197,8 @@ class TextContractTests(unittest.TestCase):
     def test_missing_translation_is_preserved_and_reported_not_invented(self):
         source = body(text="(2) In(A) is a set of input events,")
         plan = pipeline.build_page_render_plan(2, [source], {}, (623, 801))
-        self.assertFalse(any(i.kind == "translated_text" for i in plan.items))
+        self.assertEqual([(item.kind, item.text) for item in plan.items], [("original_selectable_text", source["text"])])
+        self.assertEqual(plan.ledger[0].fallback_reason, "missing_translation")
         self.assertTrue(pipeline.validate_plan_translation_quality(2, [source], {}, plan))
 
     def test_final_validation_rejects_nonoverlapping_duplicate_translation(self):

@@ -256,7 +256,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             _, block, _, plan = self.make_page(root)
             full_text = "这是完整译文的前半部分以及必须保留的后半部分。"
             plan.items[0].text = full_text[:12]
-            with (patch.object(pipeline, "build_page_render_plan", return_value=plan),
+            with (patch.object(pipeline, "_arranged_page_plan", return_value=(plan, False)),
                   patch.object(pipeline, "normalize_vector_text_layout")):
                 with self.assertRaisesRegex(RuntimeError, "translated content"):
                     pipeline.build_final_page_plan(1, [block], {block["id"]: full_text},
@@ -312,7 +312,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             plan.components.clear()
             self.assertTrue(callable(getattr(pipeline, "build_final_page_plan", None)),
                             "final plan generation must reject invalid ownership itself")
-            with patch.object(pipeline, "build_page_render_plan", return_value=plan):
+            with patch.object(pipeline, "_arranged_page_plan", return_value=(plan, False)):
                 with self.assertRaisesRegex(RuntimeError, "owner"):
                     pipeline.build_final_page_plan(
                         1, [block], translations, (200, 220),
@@ -345,7 +345,7 @@ class FinalRenderPlanTests(unittest.TestCase):
                     return doc
 
                 with (
-                    patch.object(pipeline, "build_page_render_plan", return_value=plan),
+                    patch.object(pipeline, "_arranged_page_plan", return_value=(plan, False)),
                     patch.object(pipeline, "render_plan_item") as draw,
                     patch.object(fitz, "open", side_effect=track_open),
                 ):
@@ -377,7 +377,7 @@ class FinalRenderPlanTests(unittest.TestCase):
 
             output = root / "output.pdf"
             with (
-                patch.object(pipeline, "build_page_render_plan", return_value=plan),
+                patch.object(pipeline, "_arranged_page_plan", return_value=(plan, False)),
                 patch.object(pipeline, "normalize_vector_text_layout", side_effect=finish_layout),
             ):
                 result = pipeline.write_vector_pdf(source, output, [(1, [block])], translations, 72,
@@ -397,7 +397,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             plan.items.append(replace(plan.items[0], source_ids=[second["id"]], text="另一段正文。"))
             plan.coverage.append(replace(plan.coverage[0], block_id=second["id"]))
             with (
-                patch.object(pipeline, "build_page_render_plan", return_value=plan),
+                patch.object(pipeline, "_arranged_page_plan", return_value=(plan, False)),
                 patch.object(pipeline, "normalize_vector_text_layout"),
                 patch.object(pipeline, "render_plan_item") as draw,
             ):
@@ -417,7 +417,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             plan.components.append(visual)
             plan.items.append(render_plan.RenderItem("original_image_clip", [], visual.clip_bbox,
                                                      component_id="figure", component_kind="visual"))
-            with patch.object(pipeline, "build_page_render_plan", return_value=plan):
+            with patch.object(pipeline, "_arranged_page_plan", return_value=(plan, False)):
                 result = pipeline.write_vector_pdf(source, root / "output.pdf", [(1, [block])], translations, 72,
                                                    {"plans_dir": root / "plans"})
             self.assertTrue((root / "output.pdf").exists())
@@ -504,7 +504,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             args = SimpleNamespace(render_mode="vector", strict_qa=True, qa_mode="sample",
                                    qa_sample_size=0, qa_batch_chars=7000, model="test", reasoning_effort="low", retries=1)
             with (
-                patch.object(pipeline, "build_page_render_plan", side_effect=AssertionError("QA rebuilt a plan")),
+                patch.object(pipeline, "_arranged_page_plan", side_effect=AssertionError("QA rebuilt a plan")),
                 patch.object(pipeline, "normalize_vector_text_layout", side_effect=AssertionError("QA rewrote a plan")),
                 patch.object(qa_visual, "load_render_plan_artifact", side_effect=AssertionError("QA reloaded a plan")),
                 patch.object(pipeline.qa, "choose_items_for_qa", return_value=[]),
@@ -555,7 +555,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             args = SimpleNamespace(render_mode="raster", strict_qa=True, qa_mode="sample",
                                    qa_sample_size=0, qa_batch_chars=7000, model="test",
                                    reasoning_effort="low", retries=1)
-            with (patch.object(pipeline, "build_page_render_plan",
+            with (patch.object(pipeline, "_arranged_page_plan",
                                side_effect=AssertionError("raster QA rebuilt vector layout")),
                   patch.object(pipeline.qa, "choose_items_for_qa", return_value=[])):
                 report = pipeline.run_qa_for_job(selected, translations, job, (200, 220), args,

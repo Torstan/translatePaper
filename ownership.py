@@ -1,8 +1,9 @@
-import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from geometry import bbox_overlap_area
+from classify import NORMAL_TRANSLATED_CLASSES, is_trivial_keep, normalize_text
+from geometry import bbox_area, bbox_contains, bbox_overlap_area, bbox_overlap_height, bbox_overlap_width
+from geometry import bbox_union as bounding_box_union
 
 COMPONENT_KIND_TRANSLATED_TEXT = "translated_text"
 COMPONENT_KIND_VISUAL = "visual"
@@ -30,7 +31,6 @@ CONFIDENCE_INFERRED = "inferred"
 CONFIDENCE_CONSERVATIVE = "conservative"
 CONFIDENCE_LEVELS = {CONFIDENCE_DETERMINISTIC, CONFIDENCE_INFERRED, CONFIDENCE_CONSERVATIVE}
 
-NORMAL_TRANSLATED_CLASSES = {"title", "heading", "subheading", "body"}
 VISUAL_CLASSES = {"figure_region", "table_region", "formula_region", "code_region"}
 HEADER_FOOTER_CLASSES = {"header_footer", "journal_footer"}
 TEXT_RENDER_KINDS = {"translated_text", "original_selectable_text"}
@@ -88,30 +88,11 @@ def block_bbox(block) -> tuple[float, float, float, float]:
 
 def bbox_union(boxes) -> tuple[float, float, float, float]:
     normalized = [tuple(float(value) for value in box) for box in boxes if box is not None]
-    if not normalized:
-        return (0.0, 0.0, 0.0, 0.0)
-    return (
-        min(box[0] for box in normalized),
-        min(box[1] for box in normalized),
-        max(box[2] for box in normalized),
-        max(box[3] for box in normalized),
-    )
-
-
-def bbox_area(box) -> float:
-    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
-
-
-def bbox_overlap_height(left, right) -> float:
-    return max(0.0, min(float(left[3]), float(right[3])) - max(float(left[1]), float(right[1])))
-
-
-def bbox_horizontal_overlap(left, right) -> float:
-    return max(0.0, min(float(left[2]), float(right[2])) - max(float(left[0]), float(right[0])))
+    return bounding_box_union(normalized) if normalized else (0.0, 0.0, 0.0, 0.0)
 
 
 def bboxes_are_same_visual_cluster(left, right) -> bool:
-    horizontal = bbox_horizontal_overlap(left, right)
+    horizontal = bbox_overlap_width(left, right)
     if horizontal <= 0:
         return False
     min_width = max(1.0, min(float(left[2]) - float(left[0]), float(right[2]) - float(right[0])))
@@ -121,17 +102,6 @@ def bboxes_are_same_visual_cluster(left, right) -> bool:
         return True
     vertical_gap = max(float(right[1]) - float(left[3]), float(left[1]) - float(right[3]))
     return 0 <= vertical_gap <= 10.0
-
-
-def is_trivial_block(block) -> bool:
-    text = re.sub(r"\s+", " ", str(block.get("text", ""))).strip()
-    if not text:
-        return True
-    if re.fullmatch(r"\d+", text):
-        return True
-    if re.fullmatch(r"https?://\S+", text):
-        return True
-    return False
 
 
 def page_component_to_json(component: PageComponent) -> dict:
@@ -203,7 +173,7 @@ def components_by_source_id(components: list[PageComponent]) -> dict[str, list[P
 
 def validate_ownership(page_num: int, blocks, components: list[PageComponent]) -> OwnershipValidationResult:
     issues: list[OwnershipIssue] = []
-    block_by_id = {str(block["id"]): block for block in blocks if not is_trivial_block(block)}
+    block_by_id = {str(block["id"]): block for block in blocks if not is_trivial_keep(normalize_text(block.get("text", "")))}
     non_duplicate_owners: dict[str, list[PageComponent]] = defaultdict(list)
     explicit_owners: dict[str, list[PageComponent]] = defaultdict(list)
 
@@ -236,7 +206,7 @@ def validate_ownership(page_num: int, blocks, components: list[PageComponent]) -
             if component.component_kind in NON_DUPLICATE_COMPONENT_KINDS:
                 non_duplicate_owners[source_id].append(component)
         if component.component_kind == COMPONENT_KIND_VISUAL and component.clip_bbox is not None:
-            if not _bbox_contained(component.source_bbox, component.clip_bbox, tolerance=VISUAL_CONTAINMENT_TOLERANCE):
+            if not bbox_contains(component.source_bbox, component.clip_bbox, tolerance=VISUAL_CONTAINMENT_TOLERANCE):
                 issues.append(
                     OwnershipIssue(
                         issue_code="visual_clip_undercaptures_source",
@@ -248,13 +218,13 @@ def validate_ownership(page_num: int, blocks, components: list[PageComponent]) -
                         bboxes=[component.clip_bbox, component.source_bbox],
                     )
                 )
-            if not _component_has_reason(component, REASON_MIXED_VISUAL_BODY_SPLIT):
+            if REASON_MIXED_VISUAL_BODY_SPLIT not in component.reason_codes:
                 for source_id in sorted(set(str(source_id) for source_id in component.source_ids)):
                     block = block_by_id.get(source_id)
                     if block is None:
                         continue
                     owned_block_bbox = block_bbox(block)
-                    if _bbox_contained(owned_block_bbox, component.clip_bbox, tolerance=VISUAL_CONTAINMENT_TOLERANCE):
+                    if bbox_contains(owned_block_bbox, component.clip_bbox, tolerance=VISUAL_CONTAINMENT_TOLERANCE):
                         continue
                     issues.append(
                         OwnershipIssue(
@@ -282,7 +252,7 @@ def validate_ownership(page_num: int, blocks, components: list[PageComponent]) -
             )
             continue
         owner_components = non_duplicate_owners.get(source_id, [])
-        if len(owner_components) > 1 and not _components_are_explicit_disjoint_split(owner_components):
+        if len(owner_components) > 1 and _explicit_split_components(owner_components) is None:
             issues.append(
                 OwnershipIssue(
                     issue_code="duplicate_owner",
@@ -333,48 +303,17 @@ def _make_component(
     )
 
 
-def _component_has_reason(component: PageComponent, reason: str) -> bool:
-    return reason in {str(code) for code in component.reason_codes}
-
-
-def _components_are_explicit_disjoint_split(components: list[PageComponent]) -> bool:
-    if len(components) != 2:
-        return False
-    if not all(_component_has_reason(component, REASON_MIXED_VISUAL_BODY_SPLIT) for component in components):
-        return False
-    visual_components = [component for component in components if component.component_kind == COMPONENT_KIND_VISUAL]
-    text_components = [component for component in components if component.component_kind == COMPONENT_KIND_TRANSLATED_TEXT]
-    if len(visual_components) != 1 or len(text_components) != 1:
-        return False
-    visual_component = visual_components[0]
-    text_component = text_components[0]
-    if visual_component.parent_component_id:
-        return False
-    if text_component.parent_component_id != visual_component.component_id:
-        return False
-    for index, left in enumerate(components):
-        for right in components[index + 1 :]:
-            overlap_height = bbox_overlap_height(left.source_bbox, right.source_bbox)
-            if overlap_height > MIXED_SPLIT_SOURCE_BOUNDARY_TOLERANCE:
-                return False
-    return True
-
-
-def _bbox_contained(inner, outer, *, tolerance: float = 1.0) -> bool:
-    return (
-        float(inner[0]) >= float(outer[0]) - tolerance
-        and float(inner[1]) >= float(outer[1]) - tolerance
-        and float(inner[2]) <= float(outer[2]) + tolerance
-        and float(inner[3]) <= float(outer[3]) + tolerance
-    )
-
-
 def _explicit_split_components(components: list[PageComponent]) -> tuple[PageComponent, PageComponent] | None:
-    if not _components_are_explicit_disjoint_split(components):
+    if len(components) != 2:
         return None
-    visual_component = next(component for component in components if component.component_kind == COMPONENT_KIND_VISUAL)
-    text_component = next(component for component in components if component.component_kind == COMPONENT_KIND_TRANSLATED_TEXT)
-    return visual_component, text_component
+    visual, text = components
+    if text.component_kind == COMPONENT_KIND_VISUAL:
+        visual, text = text, visual
+    if visual.parent_component_id or not _allowed_visual_text_split(visual, text):
+        return None
+    if bbox_overlap_height(visual.source_bbox, text.source_bbox) > MIXED_SPLIT_SOURCE_BOUNDARY_TOLERANCE:
+        return None
+    return visual, text
 
 
 def _split_render_items_match_components(source_id: str, image_items, text_items, components: list[PageComponent]) -> bool:
@@ -382,24 +321,24 @@ def _split_render_items_match_components(source_id: str, image_items, text_items
     if split is None:
         return False
     visual_component, text_component = split
-    source_image_items = [item for item in image_items if source_id in _item_source_ids(item)]
-    source_text_items = [item for item in text_items if source_id in _item_source_ids(item)]
+    source_image_items = [item for item in image_items if source_id in item.source_ids]
+    source_text_items = [item for item in text_items if source_id in item.source_ids]
     if not source_image_items or not source_text_items:
         return False
     visual_box = visual_component.clip_bbox or visual_component.source_bbox
     for item in source_image_items:
-        if _item_component_id(item) != visual_component.component_id:
+        if item.component_id != visual_component.component_id:
             return False
-        if str(item.component_kind or "") != COMPONENT_KIND_VISUAL:
+        if item.component_kind != COMPONENT_KIND_VISUAL:
             return False
-        if not _bbox_contained(_item_bbox(item), visual_box):
+        if not bbox_contains(item.bbox, visual_box, tolerance=1.0):
             return False
     for item in source_text_items:
-        if _item_component_id(item) != text_component.component_id:
+        if item.component_id != text_component.component_id:
             return False
-        if str(item.component_kind or "") != COMPONENT_KIND_TRANSLATED_TEXT:
+        if item.component_kind != COMPONENT_KIND_TRANSLATED_TEXT:
             return False
-        if not _bbox_contained(_item_bbox(item), text_component.source_bbox, tolerance=MIXED_SPLIT_TEXT_LAYOUT_TOLERANCE):
+        if not bbox_contains(item.bbox, text_component.source_bbox, tolerance=MIXED_SPLIT_TEXT_LAYOUT_TOLERANCE):
             return False
     return True
 
@@ -409,27 +348,14 @@ def _allowed_visual_text_split(visual_component: PageComponent, text_component: 
         return False
     if text_component.component_kind != COMPONENT_KIND_TRANSLATED_TEXT:
         return False
-    if not _component_has_reason(visual_component, REASON_MIXED_VISUAL_BODY_SPLIT):
+    if REASON_MIXED_VISUAL_BODY_SPLIT not in visual_component.reason_codes:
         return False
-    if not _component_has_reason(text_component, REASON_MIXED_VISUAL_BODY_SPLIT):
+    if REASON_MIXED_VISUAL_BODY_SPLIT not in text_component.reason_codes:
         return False
     return text_component.parent_component_id == visual_component.component_id
 
 
-def _best_visual_region_for_block(block, visual_regions):
-    block_box = block_bbox(block)
-    best_index = None
-    best_overlap = 0.0
-    for index, region in enumerate(visual_regions):
-        region_box = tuple(float(value) for value in (region.get("bbox") or block_box))
-        overlap = bbox_overlap_area(block_box, region_box)
-        if overlap > best_overlap:
-            best_index = index
-            best_overlap = overlap
-    return best_index
-
-
-def _merge_visual_regions(regions: list[dict]) -> list[dict]:
+def merge_visual_regions(regions: list[dict]) -> list[dict]:
     merged: list[dict] = []
     for region in regions:
         current = dict(region)
@@ -481,22 +407,16 @@ def _merge_visual_regions(regions: list[dict]) -> list[dict]:
     return merged
 
 
-def merge_visual_regions(regions: list[dict]) -> list[dict]:
-    return _merge_visual_regions(regions)
-
-
 def build_page_components(
     page_num: int,
     blocks,
     classes: dict[str, str],
     *,
     visual_regions: list[dict],
-    visual_covered_text_ids: set[str] | None = None,
     duplicate_ids: set[str] | None = None,
     skip_ids: set[str] | None = None,
 ) -> list[PageComponent]:
-    visual_regions = _merge_visual_regions(visual_regions)
-    visual_covered_text_ids = set(visual_covered_text_ids or ())
+    visual_regions = merge_visual_regions(visual_regions)
     duplicate_ids = set(duplicate_ids or ())
     skip_ids = set(skip_ids or ())
 
@@ -505,19 +425,13 @@ def build_page_components(
     components: list[PageComponent] = []
     component_index = 1
 
-    for region_index, region in enumerate(visual_regions):
+    for region in visual_regions:
         source_ids = {str(source_id) for source_id in region.get("source_ids", []) if str(source_id) in block_by_id}
         mixed_body_source_ids = {
             str(source_id)
             for source_id in region.get("mixed_body_source_ids", [])
             if str(source_id) in block_by_id
         }
-        for source_id in sorted(visual_covered_text_ids):
-            block = block_by_id.get(source_id)
-            if block is None:
-                continue
-            if _best_visual_region_for_block(block, visual_regions) == region_index:
-                source_ids.add(source_id)
         source_ids = sorted(source_ids - duplicate_ids)
         if not source_ids:
             continue
@@ -595,7 +509,7 @@ def build_page_components(
             component_kind = COMPONENT_KIND_VISUAL
             confidence = CONFIDENCE_CONSERVATIVE
             reason_codes = [classification, "visual_classification"]
-        elif is_trivial_block(block):
+        elif is_trivial_keep(normalize_text(block.get("text", ""))):
             component_kind = COMPONENT_KIND_SKIP
             confidence = CONFIDENCE_DETERMINISTIC
             reason_codes = ["trivial_block"]
@@ -622,53 +536,27 @@ def build_page_components(
     return components
 
 
-def _item_bbox(item):
-    return tuple(float(value) for value in item.bbox)
-
-
-def _item_source_ids(item) -> list[str]:
-    return [str(source_id) for source_id in (item.source_ids or [])]
-
-
-def _item_component_id(item) -> str:
-    return str(item.component_id or "")
-
-
-def _significant_overlap(left, right, *, min_overlap_ratio: float, min_overlap_height: float) -> bool:
-    if bbox_overlap_height(left, right) < min_overlap_height:
-        return False
-    overlap = bbox_overlap_area(left, right)
-    if overlap <= 0:
-        return False
-    return overlap > min(bbox_area(left), bbox_area(right)) * min_overlap_ratio
-
-
 def validate_render_layer_exclusivity(
     plan,
     components: list[PageComponent],
-    *,
-    min_overlap_ratio: float = 0.05,
-    min_overlap_height: float = 4.0,
-    max_visual_overcapture_ratio: float = 0.02,
 ) -> OwnershipValidationResult:
+    from render_plan import bbox_significantly_overlaps_protected
+
     page_num = plan.page_num
     issues: list[OwnershipIssue] = []
     items = plan.items
     image_items = [item for item in items if item.kind in IMAGE_RENDER_KINDS]
     text_items = [item for item in items if item.kind in TEXT_RENDER_KINDS]
-    image_ids = {source_id for item in image_items for source_id in _item_source_ids(item)}
-    text_ids = {source_id for item in text_items for source_id in _item_source_ids(item)}
-    components_by_source_id: dict[str, list[PageComponent]] = defaultdict(list)
-    for component in components:
-        for source_id in component.source_ids:
-            components_by_source_id[str(source_id)].append(component)
+    image_ids = {source_id for item in image_items for source_id in item.source_ids}
+    text_ids = {source_id for item in text_items for source_id in item.source_ids}
+    owners_by_source = components_by_source_id(components)
 
     for source_id in sorted(image_ids & text_ids):
         if _split_render_items_match_components(
             source_id,
             image_items,
             text_items,
-            components_by_source_id.get(source_id, []),
+            owners_by_source.get(source_id, []),
         ):
             continue
         issues.append(
@@ -686,16 +574,16 @@ def validate_render_layer_exclusivity(
     component_by_id = {component.component_id: component for component in components}
     visual_render_boxes_by_component_id: dict[str, list[tuple[float, float, float, float]]] = defaultdict(list)
     for image_item in image_items:
-        image_component_id = _item_component_id(image_item)
+        image_component_id = image_item.component_id
         if image_component_id:
-            visual_render_boxes_by_component_id[image_component_id].append(_item_bbox(image_item))
+            visual_render_boxes_by_component_id[image_component_id].append(image_item.bbox)
 
     for image_item in image_items:
-        image_component_id = _item_component_id(image_item)
+        image_component_id = image_item.component_id
         image_component = component_by_id.get(image_component_id)
         if image_component is None or image_component.component_kind != COMPONENT_KIND_VISUAL:
             continue
-        image_box = _item_bbox(image_item)
+        image_box = image_item.bbox
         for translated_component in translated_components:
             if translated_component.component_id == image_component_id:
                 continue
@@ -706,7 +594,7 @@ def validate_render_layer_exclusivity(
             overlap = bbox_overlap_area(image_box, translated_component.source_bbox)
             source_overlap = bbox_overlap_area(image_component.source_bbox, translated_component.source_bbox)
             captured_beyond_visual_source = max(0.0, overlap - source_overlap)
-            if captured_beyond_visual_source > bbox_area(translated_component.source_bbox) * max_visual_overcapture_ratio:
+            if captured_beyond_visual_source > bbox_area(translated_component.source_bbox) * 0.02:
                 issues.append(
                     OwnershipIssue(
                         issue_code="visual_clip_overcaptures_translated_component",
@@ -720,8 +608,8 @@ def validate_render_layer_exclusivity(
                 )
 
     for text_item in text_items:
-        text_box = _item_bbox(text_item)
-        text_component_id = _item_component_id(text_item)
+        text_box = text_item.bbox
+        text_component_id = text_item.component_id
         for visual_component in visual_components:
             if visual_component.component_id == text_component_id:
                 continue
@@ -729,19 +617,14 @@ def validate_render_layer_exclusivity(
                 visual_component.clip_bbox or visual_component.source_bbox
             ]
             for visual_box in visual_boxes:
-                if _significant_overlap(
-                    text_box,
-                    visual_box,
-                    min_overlap_ratio=min_overlap_ratio,
-                    min_overlap_height=min_overlap_height,
-                ):
+                if bbox_significantly_overlaps_protected(text_box, visual_box):
                     issues.append(
                         OwnershipIssue(
                             issue_code="text_over_visual_component",
                             severity="error",
                             page_num=page_num,
                             message=f"text item overlaps unrelated visual component {visual_component.component_id}",
-                            source_ids=_item_source_ids(text_item),
+                            source_ids=list(text_item.source_ids),
                             component_ids=[text_component_id, visual_component.component_id],
                             bboxes=[text_box, visual_box],
                         )

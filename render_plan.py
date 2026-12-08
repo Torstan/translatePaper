@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Literal
 
 import ownership
+from ownership import TEXT_RENDER_KINDS
 from classify import is_trivial_keep, normalize_text
-from geometry import bbox_overlap_area, subtract_bbox
+from geometry import bbox_area, bbox_contains, bbox_intersection, bbox_overlap_area, bbox_overlap_height, subtract_bbox
 
 
 VECTOR_BODY_COLOR = (0, 0, 0)
@@ -470,10 +471,13 @@ def validate_plan_coverage(
 
 def validate_source_image_coverage(plan: PageRenderPlan, source_images: list[RenderItem]) -> list[str]:
     """Check original image obligations after layout, including split visual crops."""
+    if not source_images:
+        return []
+    ledger = plan.ledger
     errors = []
     for source in source_images:
         for source_id in source.source_ids:
-            entries = [entry for entry in plan.ledger if entry.block_id == source_id]
+            entries = [entry for entry in ledger if entry.block_id == source_id]
             remaining = [source.bbox]
             for item in plan.items:
                 if item.kind == "original_image_clip" and source_id in item.source_ids:
@@ -484,20 +488,27 @@ def validate_source_image_coverage(plan: PageRenderPlan, source_images: list[Ren
     return errors
 
 
-def bbox_area(box) -> float:
-    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
-
-
-def bbox_overlap_height(a, b) -> float:
-    return max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-
-
 def bbox_significantly_overlaps_protected(box, protected_box) -> bool:
     """Ignore edge contact up to 6pt or 5% of the smaller box in layout and QA."""
     if bbox_overlap_height(box, protected_box) <= 6.0:
         return False
     overlap = bbox_overlap_area(box, protected_box)
     return overlap > min(bbox_area(box), bbox_area(protected_box)) * 0.05
+
+
+def overlapping_protected_items(text, protected_items, components):
+    """Report text over a visual clip, allowing source-backed native image overlays."""
+    for image in protected_items:
+        if not bbox_significantly_overlaps_protected(text.bbox, image.bbox):
+            continue
+        if text.kind == "original_selectable_text" and image.source_image_xref is not None:
+            overlap = bbox_intersection(text.bbox, image.bbox)
+            if any(component.component_id == text.component_id
+                   and set(text.source_ids).issubset(component.source_ids)
+                   and bbox_contains(overlap, component.source_bbox, tolerance=0.0)
+                   for component in components):
+                continue
+        yield image
 
 
 def validate_plan_ownership(plan: PageRenderPlan, blocks) -> ownership.OwnershipValidationResult:
@@ -516,11 +527,10 @@ def validate_plan_layout(plan: PageRenderPlan, page_size) -> list[str]:
         x0, y0, x1, y1 = item.bbox
         if x0 < -6.0 or y0 < -6.0 or x1 > width + 6.0 or y1 > height + 6.0:
             errors.append(f"page {plan.page_num} item {item.source_ids} outside page bounds")
-        if item.kind != "translated_text":
+        if item.kind not in TEXT_RENDER_KINDS:
             continue
-        for protected_item in protected:
-            if bbox_significantly_overlaps_protected(item.bbox, protected_item.bbox):
-                errors.append(f"page {plan.page_num} text {item.source_ids} overlaps protected {protected_item.source_ids}")
+        for protected_item in overlapping_protected_items(item, protected, plan.components):
+            errors.append(f"page {plan.page_num} text {item.source_ids} overlaps protected {protected_item.source_ids}")
     return errors
 
 
@@ -529,7 +539,7 @@ def validate_plan_text_overlaps(plan: PageRenderPlan) -> list[str]:
     text_items = [
         item
         for item in plan.items
-        if item.kind in {"translated_text", "original_selectable_text"} and bbox_area(item.bbox) > 0
+        if item.kind in TEXT_RENDER_KINDS and bbox_area(item.bbox) > 0
     ]
     for left_idx, left in enumerate(text_items):
         for right in text_items[left_idx + 1 :]:

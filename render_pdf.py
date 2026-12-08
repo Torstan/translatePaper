@@ -1,13 +1,11 @@
 import io
-import math
 import sys
 from pathlib import Path
 
 from PIL import Image
 
-from geometry import bbox_intersection
+from geometry import bbox_intersection, page_to_pixel_crop_box
 from layout import (
-    VECTOR_BODY_COLOR,
     TextStyle,
     drawable_pdf_line_tokens,
     pdf_token_font,
@@ -17,7 +15,7 @@ from layout import (
     text_box_fit_plan,
     text_style,
 )
-from render_plan import RenderItem
+from render_plan import TEXT_RENDER_KINDS, VECTOR_BODY_COLOR, RenderItem
 from regions import grouped_image_row_clips, image_info_preserve_bbox, valid_image_insert_bbox
 
 
@@ -48,7 +46,6 @@ def insert_vector_textbox(
     *,
     line_height_factor: float = 1.22,
     paragraph_spacing: float = 0.0,
-    letter_spacing: float = 0.0,
     min_line_height_factor: float | None = None,
     min_paragraph_spacing: float | None = None,
 ):
@@ -57,7 +54,7 @@ def insert_vector_textbox(
 
     style = TextStyle(
         font_size=font_size, line_height_factor=line_height_factor,
-        paragraph_spacing=paragraph_spacing, letter_spacing=letter_spacing,
+        paragraph_spacing=paragraph_spacing,
         color=color, min_line_height_factor=min_line_height_factor,
         min_paragraph_spacing=min_paragraph_spacing,
     )
@@ -67,7 +64,7 @@ def insert_vector_textbox(
     draw_mixed_pdf_lines(
         page, fitz, rect, plan.lines, plan.font_size,
         plan.font_size * plan.line_height_factor, color,
-        paragraph_spacing=plan.paragraph_spacing, letter_spacing=letter_spacing,
+        paragraph_spacing=plan.paragraph_spacing,
     )
     return True
 
@@ -82,7 +79,6 @@ def draw_mixed_pdf_lines(
     color,
     *,
     paragraph_spacing: float = 0.0,
-    letter_spacing: float = 0.0,
 ):
     y = rect.y0 + font_size
     for line in lines:
@@ -114,7 +110,7 @@ def draw_mixed_pdf_lines(
                     fontname=fontname,
                     color=color,
                 )
-            x += pdf_token_width(fitz, token, font_size) + letter_spacing
+            x += pdf_token_width(fitz, token, font_size)
         y += line_height
 
 
@@ -193,14 +189,8 @@ def source_image_clip_stream(source_image_path: Path, page_rect, bbox) -> bytes 
         return None
     with Image.open(source_image_path) as image:
         source = image.convert("RGB")
-        scale_x = source.width / max(1.0, float(page_rect.width))
-        scale_y = source.height / max(1.0, float(page_rect.height))
-        crop_box = (
-            max(0, int(math.floor(rect[0] * scale_x))),
-            max(0, int(math.floor(rect[1] * scale_y))),
-            min(source.width, int(math.ceil(rect[2] * scale_x))),
-            min(source.height, int(math.ceil(rect[3] * scale_y))),
-        )
+        page_size = max(1.0, float(page_rect.width)), max(1.0, float(page_rect.height))
+        crop_box = page_to_pixel_crop_box(source.size, rect, page_size)
         if crop_box[2] <= crop_box[0] or crop_box[3] <= crop_box[1]:
             return None
         clipped = source.crop(crop_box)
@@ -222,14 +212,13 @@ def insert_source_image_clip(out_page, fitz, source_image_path: Path, page_rect,
 
 def render_plan_item(out_page, src_page, fitz, item: RenderItem, dpi: int, source_image_path: Path | None = None):
     rect = fitz.Rect(item.bbox)
-    if item.kind in {"translated_text", "original_selectable_text"}:
+    if item.kind in TEXT_RENDER_KINDS:
         style = text_style(render_text_style_name(item))
         color = item.color if item.kind == "translated_text" else VECTOR_BODY_COLOR
         if insert_vector_textbox(
             out_page, fitz, rect, item.text, item.font_size or style.font_size, color,
             line_height_factor=style.line_height_factor,
             paragraph_spacing=style.paragraph_spacing,
-            letter_spacing=style.letter_spacing,
             min_line_height_factor=style.min_line_height_factor,
             min_paragraph_spacing=style.min_paragraph_spacing,
         ):
