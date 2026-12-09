@@ -113,6 +113,27 @@ class ClassificationAndReferenceTests(unittest.TestCase):
         self.assertEqual(" ".join(item.text.split()), " ".join(reference.split()))
         self.assertEqual(layout.validate_plan_text_fit(plan), [])
 
+        multi_ref = (
+            "[1] Joshua Achiam, David Held, and Pieter Abbeel. 2017.\n"
+            "Constrained Policy Optimization. arXiv:1705.10528.\n"
+            "[2] Michael Ahn, Anthony Brohan, et al. 2022.\n"
+            "Do As I Can, Not As I Say. arXiv:2204.01691."
+        )
+        mblocks = [
+            block("p038b0001", 38, "References", x0=46, y0=485, x1=100, y1=495),
+            block("p038b0002", 38, multi_ref, x0=49, y0=500, x1=441, y1=560),
+        ]
+        mplan = pdf.build_page_render_plan(38, mblocks, {}, page_size=(486, 720))
+        mitem = next(i for i in mplan.items if i.source_ids == ["p038b0002"])
+        self.assertEqual(mitem.text.splitlines(), [
+            "[1] Joshua Achiam, David Held, and Pieter Abbeel. 2017. Constrained Policy Optimization. arXiv:1705.10528.",
+            "[2] Michael Ahn, Anthony Brohan, et al. 2022. Do As I Can, Not As I Say. arXiv:2204.01691.",
+        ])
+        self.assertEqual(
+            pdf._reflow_reference_text("[1]\nAuthor A.\nTitle.\n[2]\nAuthor B.\nStudy.").splitlines(),
+            ["[1] Author A. Title.", "[2] Author B. Study."],
+        )
+
     def test_visual_regions_preserve_figures_tables_code_and_exclude_prose(self):
         cases = [
             ("figure_with_labels", 3, [
@@ -214,6 +235,49 @@ class ClassificationAndReferenceTests(unittest.TestCase):
         ref_hdr = next(i for i in plan38.items if i.source_ids == ["p038b0001"])
         self.assertEqual(ref_hdr.style_name, "heading")
 
+    def test_running_headers_with_page_numbers_and_run_in_subsubsections_are_classified_cleanly(self):
+        p2 = [
+            {**block("p002b0001", 2, "2\nBin Xu", x0=45, y0=61.8, x1=440, y1=69.8), "font_size": 8.0, "is_bold": False},
+            {**block("p002b0002", 2, "3.2.1\nAgent Modules. At the system level, learning includes how the agent is modularized into components.", x0=45, y0=178, x1=441, y1=260), "font_size": 10.0, "is_bold": False},
+        ]
+        p3 = [
+            {**block("p003b0001", 3, "AI Agent Systems: Architectures, Applications, and Evaluation\n3", x0=45, y0=61.8, x1=440, y1=69.8), "font_size": 8.0, "is_bold": False},
+            {**block("p003b0002", 3, "This body paragraph explains the execution loop in detail.", x0=45, y0=100, x1=440, y1=140), "font_size": 10.0, "is_bold": False},
+        ]
+        p4 = [
+            {**block("p004b0001", 4, "4\nBin Xu", x0=45, y0=61.8, x1=440, y1=69.8), "font_size": 8.0, "is_bold": False},
+        ]
+        p5 = [
+            {**block("p005b0001", 5, "AI Agent Systems: Architectures, Applications, and Evaluation\n5", x0=45, y0=61.8, x1=440, y1=69.8), "font_size": 8.0, "is_bold": False},
+        ]
+        marked = classify.mark_running_headers([(2, p2), (3, p3), (4, p4), (5, p5)])
+        by_page = dict(marked)
+        for pno, bid in ((2, "p002b0001"), (3, "p003b0001"), (4, "p004b0001"), (5, "p005b0001")):
+            with self.subTest(page=pno):
+                cls = classify.classify_blocks(by_page[pno], [], body_font_size=10.0)
+                self.assertEqual(cls[bid], "header_footer")
+        cls2 = classify.classify_blocks(by_page[2], [], body_font_size=10.0)
+        self.assertEqual(cls2["p002b0002"], "body")
+
+        # Body-margin repeating lines (e.g. yMin=75 on Letter page) must not be dropped as running headers,
+        # and non-bold split numbered headings ("1.\nIntroduction") remain headings.
+        body_rep_pages = [
+            (2, [
+                {**block("p002b0010", 2, "Model Acc Latency", x0=72, y0=75, x1=260, y1=87), "font_size": 10.0, "is_bold": False},
+                {**block("p002b0011", 2, "1.\nIntroduction", x0=72, y0=120, x1=200, y1=136), "font_size": 14.0, "is_bold": False},
+            ]),
+            (3, [
+                {**block("p003b0010", 3, "Model Acc Latency", x0=72, y0=75, x1=260, y1=87), "font_size": 10.0, "is_bold": False},
+            ]),
+        ]
+        marked_rep = dict(classify.mark_running_headers(body_rep_pages, page_sizes={2: (612, 792), 3: (612, 792)}))
+        cls_rep = classify.classify_blocks(marked_rep[2], [], body_font_size=10.0)
+        self.assertNotEqual(cls_rep["p002b0010"], "header_footer")
+        self.assertEqual(cls_rep["p002b0011"], "heading")
+        self.assertFalse(bool(pdf._MATH_FONT_RE.search("STIXTwoText-Regular")))
+        self.assertTrue(bool(pdf._MATH_FONT_RE.search("STIXTwoMath-Regular")))
+        self.assertTrue(all(ch in pdf._NON_MATH_DECOR_GLYPHS for ch in "*∗†‡§¶"))
+
 
 class TranslationCleanupTests(unittest.TestCase):
     def test_reflow_joins_soft_breaks_and_preserves_theorem_starts(self):
@@ -255,6 +319,32 @@ class CoverageExtractionAndSerializationTests(unittest.TestCase):
             block("p002b0001", 2, "ICML 2024", x0=40, y0=720, x1=120, y1=735),
         ]
         self.assertEqual(classify.classify_blocks(header_blocks, []), {"p001b0001": "header_footer", "p002b0001": "header_footer"})
+
+    def test_extract_pdf_source_splits_merged_bold_heading_from_following_body(self):
+        fitz = render_pdf.load_fitz()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source_pdf = Path(tmp_dir) / "merged_heading.pdf"
+            with fitz.open() as doc:
+                p = doc.new_page(width=486, height=720)
+                # Tightly spaced bold heading + regular body (ACM acmart spacing ~4.8pt)
+                p.insert_text((45, 273), "7.2", fontname="hebo", fontsize=10.0)
+                p.insert_text((68, 273), "Long-Term Memory and Context Management", fontname="hebo", fontsize=10.0)
+                p.insert_text((45, 288), "Long-horizon tasks demand memory beyond raw context windows.", fontname="tiro", fontsize=10.0)
+                p.insert_text((45, 300), "Agents must store, retrieve, and update state without contradictions.", fontname="tiro", fontsize=10.0)
+                p.insert_text((45, 312), "Retrieval-augmented generation provides a strong baseline for grounding.", fontname="tiro", fontsize=10.0)
+                doc.save(source_pdf)
+            pages, _ = pdf.extract_pdf_source(source_pdf)
+        blocks = pages[0]
+        self.assertEqual(len(blocks), 2)
+        self.assertIn("7.2", blocks[0]["text"])
+        self.assertIn("Long-Term Memory", blocks[0]["text"])
+        self.assertNotIn("Long-horizon tasks", blocks[0]["text"])
+        self.assertTrue(blocks[0].get("is_bold"))
+        self.assertTrue(blocks[1]["text"].startswith("Long-horizon tasks"))
+        self.assertFalse(blocks[1].get("is_bold"))
+        classes = classify.classify_blocks(blocks, [], body_font_size=10.0)
+        self.assertEqual(classes[blocks[0]["id"]], "heading")
+        self.assertEqual(classes[blocks[1]["id"]], "body")
 
     def test_write_vector_pdf_writes_deterministic_plan_artifact_and_preserves_error_on_write_failure(self):
         fitz = render_pdf.load_fitz()

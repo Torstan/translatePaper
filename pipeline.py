@@ -51,8 +51,10 @@ def set_work_dir(work_dir: Path) -> None:
     TMP_ROOT = work_dir
 
 
-_BOLD_FONT_RE = re.compile(r"(?i)(?:bold|bd\b|bx\b|semibold|demi|heavy|black|medium)")
-_ITALIC_FONT_RE = re.compile(r"(?i)(?:italic|oblique|ti\d|sl\d)")
+_BOLD_FONT_RE = re.compile(r"(?i)(?:bold|bd\b|bx\b|semibold|demi|heavy|black|medium|tb\b|tz\b)")
+_ITALIC_FONT_RE = re.compile(r"(?i)(?:italic|oblique|ti\d|sl\d|ti\b)")
+_MATH_FONT_RE = re.compile(r"(?i)(?:math|txexs|txmia|txsys|cmmi|cmsy|cmex|msam|msbm|mtmi|mtsy|symbol|eufm|eurm)")
+_NON_MATH_DECOR_GLYPHS = frozenset("•·●○◦▪■-*∗†‡§¶")
 
 
 def _extract_page_graphics(page) -> tuple[list[dict], list[list[float]]]:
@@ -89,27 +91,125 @@ def _extract_page_graphics(page) -> tuple[list[dict], list[list[float]]]:
     return drawings, image_boxes
 
 
+def _group_visual_lines(raw_lines: list[dict]) -> list[list[dict]]:
+    """Group same-baseline raw PyMuPDF lines into logical visual lines."""
+    vlines: list[list[dict]] = []
+    for ln in raw_lines:
+        if vlines and not ln["is_rotated"] and not vlines[-1][-1]["is_rotated"]:
+            pb, cb = vlines[-1][-1]["bbox"], ln["bbox"]
+            ov = min(pb[3], cb[3]) - max(pb[1], cb[1])
+            min_h = max(1.0, min(pb[3] - pb[1], cb[3] - cb[1]))
+            if (ov >= min_h * 0.50 or abs(pb[1] - cb[1]) <= 2.5) and cb[0] >= pb[2] - 4.0:
+                vlines[-1].append(ln)
+                continue
+        vlines.append([ln])
+    return vlines
+
+
+def _split_heading_body_visual_lines(vlines: list[list[dict]]) -> list[list[dict]]:
+    """Split raw blocks when standalone bold heading visual lines precede regular body prose."""
+    if len(vlines) < 2:
+        return [[ln for vl in vlines for ln in vl]]
+
+    def vl_info(vl: list[dict]) -> tuple[str, bool, bool, float, int]:
+        text = classify.normalize_text(" ".join(ln["text"] for ln in vl))
+        tot = sum(ln["total_chars"] for ln in vl)
+        bold = sum(ln["bold_chars"] for ln in vl)
+        math_ch = sum(ln["math_chars"] for ln in vl)
+        rot = any(ln["is_rotated"] for ln in vl)
+        sc: Counter[float] = Counter()
+        for ln in vl:
+            sc.update(ln["size_counts"])
+        sz = sc.most_common(1)[0][0] if sc else 0.0
+        is_bold_line = not rot and tot > 0 and bold * 10 >= tot * 8 and math_ch * 4 < tot
+        return text, is_bold_line, rot, sz, tot
+
+    infos = [vl_info(vl) for vl in vlines]
+    segments: list[list[dict]] = []
+    start = 0
+    while start < len(vlines):
+        split_at = None
+        if infos[start][1]:
+            for end in range(start + 1, min(start + 3, len(vlines))):
+                if not all(infos[i][1] for i in range(start, end)):
+                    break
+                if infos[end][1] or infos[end][2]:
+                    continue
+                hdr_text = classify.normalize_text("\n".join(infos[i][0] for i in range(start, end)))
+                hdr_sz = infos[start][3]
+                if not (classify.is_heading_text(hdr_text, block={"is_bold": True, "font_size": hdr_sz}) or classify.is_reference_heading(hdr_text)):
+                    continue
+                rem_text = classify.normalize_text("\n".join(infos[i][0] for i in range(end, len(vlines))))
+                if classify.is_prose_row_text(infos[end][0]) or classify.is_prose_row_text(rem_text) or len(rem_text) >= 40:
+                    split_at = end
+                    break
+        if split_at is not None:
+            segments.append([ln for vl in vlines[start:split_at] for ln in vl])
+            start = split_at
+        else:
+            segments.append([ln for vl in vlines[start:] for ln in vl])
+            break
+    return segments
+
+
+def _build_extracted_block(pidx: int, bidx: int, raw_lines: list[dict]) -> dict | None:
+    btext = classify.normalize_text("\n".join(ln["text"] for ln in raw_lines))
+    if not btext:
+        return None
+    x0 = min(ln["bbox"][0] for ln in raw_lines)
+    y0 = min(ln["bbox"][1] for ln in raw_lines)
+    x1 = max(ln["bbox"][2] for ln in raw_lines)
+    y1 = max(ln["bbox"][3] for ln in raw_lines)
+    size_counts: Counter[float] = Counter()
+    bold_chars = italic_chars = math_chars = total_chars = rot_lines = 0
+    lead_bold = raw_lines[0]["lead_bold"]
+    for ln in raw_lines:
+        size_counts.update(ln["size_counts"])
+        bold_chars += ln["bold_chars"]
+        italic_chars += ln["italic_chars"]
+        math_chars += ln["math_chars"]
+        total_chars += ln["total_chars"]
+        rot_lines += 1 if ln["is_rotated"] else 0
+    blk = {
+        "id": f"p{pidx:03d}b{bidx:04d}", "page": pidx, "block_index": bidx,
+        "xMin": x0, "yMin": y0, "xMax": x1, "yMax": y1, "text": btext,
+    }
+    if size_counts:
+        blk["font_size"] = size_counts.most_common(1)[0][0]
+    if total_chars > 0:
+        blk["is_bold"] = bold_chars * 2 >= total_chars
+        blk["is_italic"] = italic_chars * 2 >= total_chars
+    if lead_bold:
+        blk["lead_bold"] = True
+    if raw_lines and rot_lines * 2 > len(raw_lines):
+        blk["is_rotated"] = True
+    if math_chars > 0 and (math_chars >= 2 or total_chars <= 40) and not classify.is_prose_row_text(btext):
+        blk["has_math_font"] = True
+    return blk
+
+
 def extract_pdf_source(pdf_path: Path) -> tuple[list[list[dict]], dict[int, list[dict]]]:
-    """Extract text blocks (with typography metadata) and line rows directly via PyMuPDF."""
+    """Extract text blocks (splitting merged heading+body transitions) and line rows via PyMuPDF."""
     pages, lines_by_page = [], {}
     with load_fitz().open(pdf_path) as doc:
         for pidx, page in enumerate(doc, 1):
-            pblocks, plines = [], []
-            for bidx, block in enumerate(page.get_text("dict").get("blocks", []), 1):
+            pblocks, plines, next_bidx = [], [], 1
+            for block in page.get_text("dict").get("blocks", []):
                 if block.get("type") != 0:
                     continue
-                lines, size_counts = [], Counter()
-                bold_chars = italic_chars = total_chars = rot_lines = total_lines = 0
-                lead_bold = seen_first_span = False
+                raw_lines = []
                 for line in block.get("lines", []):
                     spans = line.get("spans", [])
-                    if text := classify.normalize_text("".join(str(s.get("text", "")) for s in spans)):
-                        lines.append(text)
-                        plines.append({"page": pidx, "text": text, "bbox": tuple(float(v) for v in line["bbox"])})
-                        total_lines += 1
-                        ldir = line.get("dir", (1.0, 0.0))
-                        if ldir and abs(float(ldir[1])) > 0.5:
-                            rot_lines += 1
+                    text = classify.normalize_text("".join(str(s.get("text", "")) for s in spans))
+                    if not text:
+                        continue
+                    lbox = tuple(float(v) for v in line["bbox"])
+                    plines.append({"page": pidx, "text": text, "bbox": lbox})
+                    ldir = line.get("dir", (1.0, 0.0))
+                    is_rot = bool(ldir and abs(float(ldir[1])) > 0.5)
+                    sc: Counter[float] = Counter()
+                    bch = ich = mch = tch = 0
+                    l_bold = seen = False
                     for sp in spans:
                         st = str(sp.get("text", "")).strip()
                         if not st:
@@ -117,29 +217,25 @@ def extract_pdf_source(pdf_path: Path) -> tuple[list[list[dict]], dict[int, list
                         n, sz, fn, fl = len(st), round(float(sp.get("size", 0.0)), 1), str(sp.get("font", "")), int(sp.get("flags", 0))
                         sp_bold = bool((fl & 16) or _BOLD_FONT_RE.search(fn))
                         sp_italic = bool((fl & 2) or _ITALIC_FONT_RE.search(fn))
-                        if not seen_first_span:
-                            lead_bold, seen_first_span = sp_bold, True
+                        sp_math = bool(_MATH_FONT_RE.search(fn)) and not all(c in _NON_MATH_DECOR_GLYPHS for c in st)
+                        if not seen:
+                            l_bold, seen = sp_bold, True
                         if sz > 0:
-                            size_counts[sz] += n
-                        bold_chars += n if sp_bold else 0
-                        italic_chars += n if sp_italic else 0
-                        total_chars += n
-                if btext := classify.normalize_text("\n".join(lines)):
-                    x0, y0, x1, y1 = (float(v) for v in block["bbox"])
-                    blk = {
-                        "id": f"p{pidx:03d}b{bidx:04d}", "page": pidx, "block_index": bidx,
-                        "xMin": x0, "yMin": y0, "xMax": x1, "yMax": y1, "text": btext,
-                    }
-                    if size_counts:
-                        blk["font_size"] = size_counts.most_common(1)[0][0]
-                    if total_chars > 0:
-                        blk["is_bold"] = bold_chars * 2 >= total_chars
-                        blk["is_italic"] = italic_chars * 2 >= total_chars
-                    if lead_bold:
-                        blk["lead_bold"] = True
-                    if total_lines > 0 and rot_lines * 2 > total_lines:
-                        blk["is_rotated"] = True
-                    pblocks.append(blk)
+                            sc[sz] += n
+                        bch += n if sp_bold else 0
+                        ich += n if sp_italic else 0
+                        mch += n if sp_math else 0
+                        tch += n
+                    raw_lines.append({
+                        "text": text, "bbox": lbox, "is_rotated": is_rot, "size_counts": sc,
+                        "bold_chars": bch, "italic_chars": ich, "math_chars": mch, "total_chars": tch, "lead_bold": l_bold,
+                    })
+                if not raw_lines:
+                    continue
+                for seg in _split_heading_body_visual_lines(_group_visual_lines(raw_lines)):
+                    if blk := _build_extracted_block(pidx, next_bidx, seg):
+                        pblocks.append(blk)
+                        next_bidx += 1
             pages.append(pblocks)
             if plines:
                 lines_by_page[pidx] = plines
@@ -149,11 +245,11 @@ def extract_pdf_source(pdf_path: Path) -> tuple[list[list[dict]], dict[int, list
 def source_cache_key(pdf_path: Path, page_start: int = 1, page_end: int = 0) -> str:
     with pdf_path.open("rb") as src:
         digest = hashlib.file_digest(src, "sha256")
-    digest.update(json.dumps({"version": 4, "page_start": page_start, "page_end": page_end}, sort_keys=True).encode("utf-8"))
+    digest.update(json.dumps({"version": 5, "page_start": page_start, "page_end": page_end}, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()
 
 
-def _load_document_source(pdf_path: Path, job_paths, page_start: int = 1, page_end: int = 0) -> tuple[list[list[dict]], dict[int, list[dict]]]:
+def _load_document_source(pdf_path: Path, job_paths, page_start: int = 1, page_end: int = 0, *, page_sizes=None) -> tuple[list[list[dict]], dict[int, list[dict]]]:
     sp_path = job_paths["source_pages_path"]
     key_path, key = sp_path.with_name("source_cache_key.txt"), source_cache_key(pdf_path, page_start, page_end)
     if key_path.exists() and key_path.read_text(encoding="utf-8").strip() == key and sp_path.exists():
@@ -164,7 +260,7 @@ def _load_document_source(pdf_path: Path, job_paths, page_start: int = 1, page_e
         sp_path.parent.mkdir(parents=True, exist_ok=True)
         sp_path.write_text(json.dumps({"pages": pages, "lines": {str(k): v for k, v in lines_map.items()}}, ensure_ascii=False, indent=2), encoding="utf-8")
         key_path.write_text(key + "\n", encoding="utf-8")
-    return [b for _, b in classify.mark_running_headers(list(enumerate(pages, 1)), lines_map)], lines_map
+    return [b for _, b in classify.mark_running_headers(list(enumerate(pages, 1)), lines_map, page_sizes=page_sizes)], lines_map
 
 
 def _load_document_graphics(pdf_path: Path, job_paths, page_start: int = 1, page_end: int = 0) -> tuple[dict[int, list[dict]], dict[int, list[list[float]]]]:
@@ -355,6 +451,24 @@ def _is_bottom_centered_page_number(block, text: str, page_size) -> bool:
     return block["yMin"] >= page_size[1] - 90.0 and abs(cx - page_size[0] / 2.0) <= 50.0
 
 
+def _reflow_reference_text(text: str) -> str:
+    """Reflow soft line breaks within bibliography entries while preserving [N] entry boundaries."""
+    entries: list[str] = []
+    cur: list[str] = []
+    for raw in classify.normalize_text(text).splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if cur and re.match(r"^\[\d{1,3}\](?:\s+\S|$)", line):
+            entries.append(" ".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        entries.append(" ".join(cur))
+    return "\n".join(entries)
+
+
 def build_page_render_plan(
     page_num: int, blocks, translations, page_size, bbox_lines=None, force_reference: bool = False,
     source_analysis: PageSourceAnalysis | None = None, source_images: list[RenderItem] | None = None,
@@ -375,7 +489,7 @@ def build_page_render_plan(
         return None
 
     if source_analysis is None:
-        blocks = classify.mark_running_headers([(page_num, blocks)], {page_num: bbox_lines or []})[0][1]
+        blocks = classify.mark_running_headers([(page_num, blocks)], {page_num: bbox_lines or []}, page_sizes={page_num: page_size})[0][1]
     plan = PageRenderPlan(page_num=page_num, page_size=tuple(page_size))
     if not blocks and src_page is not None and not source_images:
         full_box, fitz_mod = (0.0, 0.0, float(page_size[0]), float(page_size[1])), fitz or load_fitz()
@@ -430,7 +544,7 @@ def build_page_render_plan(
             sname = layout.style_name_for_block(block, cls)
             rstyle = layout.text_style(sname, styles)
             rbox = adj_box(block, "heading") if sname == "heading" else bbox
-            plan.items.append(RenderItem("original_selectable_text", [bid], rbox, text=" ".join(text.split()), font_size=rstyle.font_size, style_name=sname, fallback_reason="reference_original"))
+            plan.items.append(RenderItem("original_selectable_text", [bid], rbox, text=_reflow_reference_text(text), font_size=rstyle.font_size, style_name=sname, fallback_reason="reference_original"))
         elif cls in classify.NORMAL_TRANSLATED_CLASSES:
             sname, tr = layout.style_name_for_block(block, cls), translations.get(bid)
             style, fb = layout.text_style(sname, styles), fallback_reason(text, tr)
@@ -533,7 +647,8 @@ def write_vector_pdf(
     with fitz.open(pdf_path) as src_doc, fitz.open() as out_doc:
         lines_map = lines_by_page or {}
         if source_analysis_by_page is None:
-            selected_pages = classify.mark_running_headers(selected_pages, lines_map)
+            page_sizes = {p: (float(src_doc[p - 1].rect.width), float(src_doc[p - 1].rect.height)) for p, _ in selected_pages}
+            selected_pages = classify.mark_running_headers(selected_pages, lines_map, page_sizes=page_sizes)
         total, in_ref, plans = len(selected_pages), False, []
         for out_idx, (page_num, blocks) in enumerate(selected_pages, 1):
             if out_idx == 1 or out_idx % 50 == 0 or out_idx == total:
@@ -594,7 +709,7 @@ def _prepare_document_context(pdf_path: Path, options: DocumentOptions, job_name
             raise RuntimeError(f"PDF has no pages: {pdf_path}")
         pdf_size = (float(sdoc[0].rect.width), float(sdoc[0].rect.height))
         all_sizes = {i + 1: (float(sdoc[i].rect.width), float(sdoc[i].rect.height)) for i in range(sdoc.page_count)}
-    pages, lines_map = _load_document_source(pdf_path, job_paths, options.page_start, options.page_end)
+    pages, lines_map = _load_document_source(pdf_path, job_paths, options.page_start, options.page_end, page_sizes=all_sizes)
     selected = [(i, p) for i, p in enumerate(pages, 1) if options.page_start <= i <= (options.page_end or len(pages))]
     if not selected:
         raise RuntimeError(f"no pages selected for {pdf_path}")

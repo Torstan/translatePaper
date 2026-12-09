@@ -185,6 +185,93 @@ class GeometryAndRegionTests(unittest.TestCase):
         self.assertNotIn("p001b0002", p1_vids)
         self.assertEqual(len(p1_analysis.background_drawings), 1)
 
+    def test_raster_only_figure_keeps_external_caption_translatable(self):
+        blocks = [
+            {**block("p002b0004", 2, "Fig. 1. Overview of AI agents and the agent execution loop.", x0=76, y0=406.6, x1=410, y1=415.6), "font_size": 9.0},
+            {**block("p002b0005", 2, "Fig. 1 provides a high-level visual overview of the main components and execution loop.", x0=45.8, y0=432.9, x1=441.7, y1=500.0), "font_size": 10.0},
+        ]
+        analysis = pdf.analyze_page_source(2, blocks, page_size=(486, 720), drawings=[], image_boxes=[(85.3, 221.7, 400.7, 393.7)])
+        vids = {s for r in analysis.visual_regions for s in r["source_ids"]}
+        self.assertNotIn("p002b0004", vids)
+        self.assertEqual(analysis.classes["p002b0004"], "caption")
+        self.assertIn("p002b0004", analysis.translatable_ids)
+        self.assertIn("p002b0005", analysis.translatable_ids)
+
+    def test_math_fraction_bars_and_display_vector_equation_preserve_prose_and_cluster_math(self):
+        # 1. Fraction bars in separate equations must not cluster into a fake table absorbing intervening prose.
+        eq_blocks = [
+            {**block("p033b0019", 33, "ToolSelAcc =", x0=167.5, y0=407.5, x1=221.9, y1=417.9), "font_size": 10.0, "has_math_font": True},
+            {**block("p033b0020", 33, "∑_i ∑_j 1{l_hat = l}", x0=225.4, y0=394.6, x1=314.5, y1=412.0), "font_size": 7.3, "has_math_font": True},
+            {**block("p033b0021", 33, "∑_i T_i . (13)", x0=256.3, y0=405.7, x1=440.8, y1=428.2), "font_size": 10.0, "has_math_font": True},
+            {**block("p033b0022", 33, "Let 𝑣𝑖,𝑘∈{0, 1} indicate tool call 𝑘has correct (schema-valid and semantically correct) arguments:", x0=45.8, y0=429.1, x1=440.2, y1=441.3), "font_size": 9.9},
+            {**block("p033b0023", 33, "ArgAcc =", x0=117.0, y0=456.6, x1=155.0, y1=467.1), "font_size": 10.0, "has_math_font": True},
+            {**block("p033b0024", 33, "∑_i ∑_k v_{i,k} / ∑_i K_i , (14)", x0=160.0, y0=444.4, x1=440.8, y1=477.3), "font_size": 7.3, "has_math_font": True},
+            {**block("p033b0025", 33, "If each task 𝑖is evaluated under perturbations 𝑚= 1, . . . , 𝑀with outcomes 𝑠𝑖,𝑚:", x0=45.8, y0=482.0, x1=380.0, y1=494.2), "font_size": 10.0},
+            {**block("p033b0026", 33, "If for each task we run 𝑆seeds with outcomes 𝑠𝑖,𝑠, define:", x0=45.8, y0=500.0, x1=340.0, y1=512.0), "font_size": 10.0},
+        ]
+        frac_drawings = [
+            {"bbox": (225.4, 412.5, 314.5, 412.9), "kind": "hrule", "fill": None, "stroke": (0, 0, 0), "width": 0.4},
+            {"bbox": (160.0, 461.5, 245.0, 461.9), "kind": "hrule", "fill": None, "stroke": (0, 0, 0), "width": 0.4},
+        ]
+        analysis33 = pdf.analyze_page_source(33, eq_blocks, page_size=(486, 720), drawings=frac_drawings)
+        vids33 = {s for r in analysis33.visual_regions for s in r["source_ids"]}
+        self.assertNotIn("p033b0022", vids33)
+        self.assertNotIn("p033b0025", vids33)
+        self.assertNotIn("p033b0026", vids33)
+        self.assertIn("p033b0022", analysis33.translatable_ids)
+        self.assertIn("p033b0025", analysis33.translatable_ids)
+        self.assertIn("p033b0026", analysis33.translatable_ids)
+
+        # 2. Multi-line math-font vector equation anchored by ". (24)" must stay intact as a formula clip.
+        vec_blocks = [
+            {**block("p035b0015", 35, "In reporting, it is often useful to treat the evaluation as a metric vector per benchmark:", x0=45.8, y0=405.0, x1=410.0, y1=417.0), "font_size": 10.0},
+            {**block("p035b0016", 35, "m =\n©\n«", x0=53.9, y0=440.2, x1=77.8, y1=476.5), "font_size": 10.0, "has_math_font": True},
+            {**block("p035b0017", 35, "SuccessRate, ¯𝑅, ¯𝑡, ¯𝑇, Tokens, Cost, ¯𝐾, ToolSelAcc, ArgAcc,", x0=77.8, y0=423.0, x1=304.2, y1=435.3), "font_size": 10.0, "has_math_font": True},
+            {**block("p035b0018", 35, "ToolExecSucc, RecoveryRate, ValidActRate, LoopRate, RobustSucc, WorstSucc, Var,", x0=77.8, y0=440.4, x1=409.0, y1=452.6), "font_size": 10.0, "has_math_font": True},
+            {**block("p035b0019", 35, "ViolationRate, InterventionRate", x0=77.8, y0=455.5, x1=205.9, y1=467.7), "font_size": 10.0, "has_math_font": True},
+            {**block("p035b0020", 35, "ª®®\n¬", x0=409.1, y0=440.2, x1=413.6, y1=476.5), "font_size": 10.0, "has_math_font": True},
+            {**block("p035b0021", 35, ". (24)", x0=415.4, y0=439.9, x1=440.8, y1=452.1), "font_size": 10.0, "has_math_font": True},
+            {**block("p035b0022", 35, "7\nDirections for Future Research", x0=45.8, y0=478.7, x1=200.1, y1=488.7), "font_size": 10.0, "is_bold": True},
+        ]
+        analysis35 = pdf.analyze_page_source(35, vec_blocks, page_size=(486, 720))
+        vids35 = {s for r in analysis35.visual_regions for s in r["source_ids"]}
+        expected_eq = {"p035b0016", "p035b0017", "p035b0018", "p035b0019", "p035b0020", "p035b0021"}
+        self.assertTrue(expected_eq <= vids35)
+        self.assertIn("p035b0015", analysis35.translatable_ids)
+        self.assertIn("p035b0022", analysis35.translatable_ids)
+
+        # 3. Single-column equations separated by short prose stay separate, and two-column equations do not merge across the gutter.
+        sep_blocks = [
+            {**block("p040b0001", 40, "x_1 = y_1 + z_1", x0=120, y0=400, x1=260, y1=420), "font_size": 10.0, "has_math_font": True},
+            {**block("p040b0002", 40, "where each variable denotes a bounded scalar value:", x0=45, y0=421, x1=420, y1=430), "font_size": 10.0},
+            {**block("p040b0003", 40, "x_2 = y_2 + z_2", x0=120, y0=431, x1=260, y1=445), "font_size": 10.0, "has_math_font": True},
+        ]
+        sep_analysis = pdf.analyze_page_source(40, sep_blocks, page_size=(486, 720))
+        self.assertIn("p040b0002", sep_analysis.translatable_ids)
+        self.assertFalse(any({"p040b0001", "p040b0003"} <= set(r["source_ids"]) for r in sep_analysis.visual_regions))
+
+        twocol_blocks = [
+            {**block("p041b0001", 41, "Left column prose introducing the first equation in detail.", x0=50, y0=100, x1=285, y1=140), "font_size": 10.0},
+            {**block("p041b0002", 41, "a_i = b_i + c_i", x0=60, y0=160, x1=260, y1=180), "font_size": 10.0, "has_math_font": True},
+            {**block("p041b0003", 41, "Right column prose introducing a separate equation in detail.", x0=320, y0=100, x1=555, y1=140), "font_size": 10.0},
+            {**block("p041b0004", 41, "u_j = v_j + w_j", x0=330, y0=160, x1=520, y1=180), "font_size": 10.0, "has_math_font": True},
+        ]
+        twocol_analysis = pdf.analyze_page_source(41, twocol_blocks, page_size=(612, 792))
+        self.assertFalse(any({"p041b0002", "p041b0004"} <= set(r["source_ids"]) for r in twocol_analysis.visual_regions))
+
+        # 4. Narrow booktabs tables (<160pt) containing math cells retain their top/bottom rules.
+        narrow_tbl_blocks = [
+            {**block("p042b0001", 42, "Table 2 Narrow summary.", x0=70, y0=80, x1=210, y1=92), "font_size": 9.0, "lead_bold": True},
+            {**block("p042b0002", 42, "Model", x0=72, y0=102, x1=110, y1=112), "font_size": 9.0},
+            {**block("p042b0003", 42, "α = 0.5", x0=130, y0=120, x1=180, y1=132), "font_size": 9.0, "has_math_font": True},
+        ]
+        narrow_tbl_drawings = [
+            {"bbox": (70.0, 98.0, 210.0, 98.8), "kind": "hrule", "fill": None, "stroke": (0, 0, 0), "width": 0.8},
+            {"bbox": (70.0, 140.0, 210.0, 140.8), "kind": "hrule", "fill": None, "stroke": (0, 0, 0), "width": 0.8},
+        ]
+        _, _, tbl_frames = regions.split_background_and_visual_drawings(narrow_tbl_blocks, narrow_tbl_drawings)
+        self.assertEqual(len(tbl_frames), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,7 +68,7 @@ def render_plan_item(out_page, src_page, fitz, item: RenderItem, dpi: int, *, st
             if y > rect.y1:
                 return
             if line == []:
-                y += lh + fit[1]
+                y += fit[1]
                 continue
             x = rect.x0
             bold_prefix_rem = 0

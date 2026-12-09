@@ -47,13 +47,13 @@ class TextStyle:
 
 
 DOCUMENT_STYLES = {
-    "body": TextStyle(9.2, 1.22, 2.0, 1.08, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
-    "heading": TextStyle(11.2, 1.18, 2.0, 1.12, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
-    "subheading": TextStyle(10.2, 1.18, 1.5, 1.12, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
-    "title": TextStyle(13.6, 1.15, 2.0, 1.10, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
-    "caption": TextStyle(8.6, 1.18, 1.0, 1.08, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
-    "footnote": TextStyle(8.0, 1.15, 0.5, 1.05, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
-    "reference": TextStyle(5.9, 1.10, 0.0, 1.0, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
+    "body": TextStyle(9.2, 1.22, 3.5, 1.08, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
+    "heading": TextStyle(11.2, 1.18, 2.5, 1.12, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
+    "subheading": TextStyle(10.2, 1.18, 2.0, 1.12, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
+    "title": TextStyle(13.6, 1.15, 2.5, 1.10, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
+    "caption": TextStyle(8.6, 1.18, 2.5, 1.08, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
+    "footnote": TextStyle(8.0, 1.15, 1.5, 1.05, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
+    "reference": TextStyle(5.9, 1.10, 2.0, 1.0, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
     "page_number": TextStyle(9.0, 1.10, 0.0, 1.0, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
 }
 BODY_FONT_SIZE = DOCUMENT_STYLES["body"].font_size
@@ -176,19 +176,22 @@ def derive_document_styles(pages, *, base_styles: dict[str, TextStyle] | None = 
     pg_sz = round(min(body_sz, max(7.5, _weighted_mode(pg_samples, cap_sz))), 1)
 
     return {
-        "title": TextStyle(title_sz, 1.16, 2.0, 1.10, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
-        "heading": TextStyle(h1_sz, 1.20, 2.0, 1.12, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
-        "subheading": TextStyle(sub_sz, 1.20, 1.5, 1.12, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
-        "body": TextStyle(body_sz, 1.24, 2.0, 1.10, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
-        "caption": TextStyle(cap_sz, 1.20, 1.0, 1.08, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
-        "footnote": TextStyle(fn_sz, 1.18, 0.5, 1.06, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
-        "reference": TextStyle(ref_sz, 1.16, 0.0, 1.04, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
+        "title": TextStyle(title_sz, 1.16, 2.5, 1.10, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
+        "heading": TextStyle(h1_sz, 1.20, 2.5, 1.12, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
+        "subheading": TextStyle(sub_sz, 1.20, 2.0, 1.12, cjk_font=VECTOR_FONT, latin_font="hebo", bold=True),
+        "body": TextStyle(body_sz, 1.24, 3.5, 1.10, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
+        "caption": TextStyle(cap_sz, 1.20, 2.5, 1.08, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
+        "footnote": TextStyle(fn_sz, 1.18, 1.5, 1.06, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
+        "reference": TextStyle(ref_sz, 1.16, 2.0, 1.04, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
         "page_number": TextStyle(pg_sz, 1.10, 0.0, 1.0, cjk_font=SERIF_VECTOR_FONT, latin_font="tiro", bold=False),
     }
 
 
 def _lines_height(lines, font_size: float, line_height_factor: float, paragraph_spacing: float = 0.0) -> float:
-    return 0.0 if not lines else len(lines) * font_size * line_height_factor + sum(ln == [] for ln in lines) * paragraph_spacing
+    if not lines:
+        return 0.0
+    text_lines = sum(1 for ln in lines if ln != [])
+    return text_lines * font_size * line_height_factor + (len(lines) - text_lines) * paragraph_spacing
 
 
 def fit_text_box(fitz, text: str, width: float, height: float, style: TextStyle, font_size: float | None = None):
@@ -202,15 +205,26 @@ def fit_text_box(fitz, text: str, width: float, height: float, style: TextStyle,
 
 
 def normalize_drawable_text(text: str) -> str:
-    """Normalize typographic apostrophes inside Latin words so WinAnsi fonts render cleanly."""
-    return re.sub(r"(?<=[A-Za-z0-9])[\u2018\u2019](?=[A-Za-z0-9])", "'", text)
+    """Strip invisible variation selectors and normalize typographic apostrophes inside Latin words."""
+    cleaned = re.sub(r"[\uFE00-\uFE0F]", "", text)
+    return re.sub(r"(?<=[A-Za-z0-9])[\u2018\u2019](?=[A-Za-z0-9])", "'", cleaned)
+
+
+def _is_math_symbol_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x1D400 <= cp <= 0x1D7FF
+        or 0x0370 <= cp <= 0x03FF
+        or 0x2190 <= cp <= 0x21FF
+        or 0x2200 <= cp <= 0x22FF
+        or 0x2308 <= cp <= 0x230B
+        or 0x27E8 <= cp <= 0x27E9
+        or ch in "∗†‡¯ˆ˜ℓℎℏℝℕℤℚℂ𝔼ℙℵ"
+    )
 
 
 def pdf_token_font_spec(token: str, *, style: TextStyle | None = None) -> tuple[str, str | None]:
-    if token and not token.isspace() and cjk_char_count(token) == 0 and any(
-        0x1D400 <= ord(ch) <= 0x1D7FF or 0x0370 <= ord(ch) <= 0x03FF or ch in "∗†‡≤≥∑∏√∞≈≠⊕⊗∈∉∧∨∂∇"
-        for ch in token
-    ):
+    if token and not token.isspace() and cjk_char_count(token) == 0 and any(_is_math_symbol_char(ch) for ch in token):
         path = next((p for p in MATH_VECTOR_FONT_PATHS if Path(p).exists()), None)
         return (MATH_VECTOR_FONT, path) if path else ("helv", None)
     latin_font = style.latin_font if style is not None else "helv"
@@ -358,24 +372,30 @@ def rebalance_body_text_flows(plan: PageRenderPlan, page_size, fitz=None, *, sty
                 groups[-1].append(idx)
         for group in groups:
             items, gset = [plan.items[i] for i in group], set(group)
-            if any((it.style_name or "body") == "reference" for it in items) and any(
-                bbox_overlap_height(a.bbox, b.bbox) > 3.0 and bbox_overlap_area(a.bbox, b.bbox) > min(bbox_area(a.bbox), bbox_area(b.bbox)) * 0.12
+            if any(
+                (a.style_name or "body") == "reference" and (b.style_name or "body") == "reference"
+                and bbox_overlap_height(a.bbox, b.bbox) > 3.0 and bbox_overlap_area(a.bbox, b.bbox) > min(bbox_area(a.bbox), bbox_area(b.bbox)) * 0.12
                 for idx_a, a in enumerate(items) for b in items[idx_a + 1:]
             ):
                 continue
             gbox = bbox_union([it.bbox for it in items])
             top, bot, has_top, has_bot, blocked = 0.0, page_size[1], False, False, False
-            for obox in [o.bbox for i, o in enumerate(plan.items) if i not in gset and bbox_area(o.bbox) > 0] + bg_barriers:
+            other_anchors = [(o.bbox, 2.0 if o.kind == "original_image_clip" else TEXT_PROTECTED_GAP_PT) for i, o in enumerate(plan.items) if i not in gset and bbox_area(o.bbox) > 0]
+            other_anchors.extend((b, TEXT_PROTECTED_GAP_PT) for b in bg_barriers)
+            for obox, gap_pad in other_anchors:
                 if not _horizontal_conflict(gbox, obox):
                     continue
                 if obox[3] <= gbox[1] + 1.0 or (obox[3] <= gbox[3] and obox[1] <= gbox[1]):
-                    top, has_top = max(top, obox[3] + TEXT_PROTECTED_GAP_PT), True
+                    top, has_top = max(top, obox[3] + gap_pad), True
                 elif obox[1] >= gbox[3] - 1.0 or (obox[1] >= gbox[1] and obox[3] >= gbox[3]):
-                    bot, has_bot = min(bot, obox[1] - TEXT_PROTECTED_GAP_PT), True
+                    bot, has_bot = min(bot, obox[1] - gap_pad), True
                 else:
                     blocked = True
                     break
-            if blocked or bot <= top:
+            hard_bot = bot if has_bot else max(gbox[3], page_size[1] - 2.0)
+            pref_bot = bot if has_bot else page_size[1] - min(18.0, max(0.0, page_size[1] - gbox[3]))
+            bot = pref_bot if pref_bot > top + 12.0 else hard_bot
+            if blocked or hard_bot <= top:
                 continue
             orig_y, gaps, pref, mins = min(it.bbox[1] for it in items), max(0, len(items) - 1), [], []
             for it in items:
@@ -394,10 +414,13 @@ def rebalance_body_text_flows(plan: PageRenderPlan, page_size, fitz=None, *, sty
 
             start_y = max(top, min(orig_y, top + BODY_FLOW_TOP_MAX_GAP_PT)) if has_top else orig_y
             heights, gap = fit_span(bot - start_y)
+            if sum(heights) + gap * gaps > bot - start_y + TEXT_FIT_EPSILON_PT and hard_bot > bot:
+                bot = hard_bot
+                heights, gap = fit_span(bot - start_y)
             if sum(heights) + gap * gaps > bot - start_y + TEXT_FIT_EPSILON_PT:
                 if has_top:
                     start_y, (heights, gap) = top, fit_span(bot - top)
-                elif has_bot and sum(mins) <= bot - top + TEXT_FIT_EPSILON_PT:
+                elif sum(mins) <= bot - top + TEXT_FIT_EPSILON_PT:
                     gap = min(BODY_FLOW_MIN_GAP_PT, max(0.0, (bot - top - sum(mins)) / gaps)) if gaps else 0.0
                     start_y, heights = max(top, min(orig_y, bot - (sum(mins) + gap * gaps))), mins
             if sum(heights) + gap * gaps <= bot - start_y + TEXT_FIT_EPSILON_PT:
@@ -463,8 +486,21 @@ def avoid_image_overlaps(plan: PageRenderPlan, fitz=None, *, styles: dict[str, T
                 break
 
 
+def _heading_text_violates_purity(text: str) -> bool:
+    norm = normalize_text(text)
+    if not norm:
+        return False
+    if len(norm) > 180:
+        return True
+    body = re.sub(r"^(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?\s+", "", norm)
+    zh_ends = len(re.findall(r"[。！？]", body))
+    en_ends = len(re.findall(r"[.!?](?:\s|$)", body))
+    return zh_ends >= 2 or (zh_ends == 1 and len(norm) > 60) or (en_ends >= 2 and len(norm) > 80)
+
+
 def text_item_style_issues(
-    item: RenderItem, classifications: set[str], *, font_tolerance: float = 0.01, styles: dict[str, TextStyle] | None = None,
+    item: RenderItem, classifications: set[str], *, font_tolerance: float = 0.01,
+    styles: dict[str, TextStyle] | None = None, check_heading_purity: bool = True,
 ) -> list[tuple[str, str]]:
     if item.kind not in TEXT_RENDER_KINDS:
         return []
@@ -474,6 +510,8 @@ def text_item_style_issues(
     sname, issues = item.style_name or "body", []
     if allowed and sname not in allowed:
         issues.append(("style_hierarchy", f"has style {sname}, expected {'/'.join(sorted(allowed))}"))
+    if check_heading_purity and sname in {"heading", "subheading"} and _heading_text_violates_purity(item.text):
+        issues.append(("heading_purity", f"has style {sname} but text looks like multi-sentence or long prose ({len(normalize_text(item.text))} chars)"))
     default = text_style(sname, styles).font_size
     body_default = text_style("body", styles).font_size
     lo, hi = (SHRINK_FIT_MIN_FONT_SIZE, body_default) if (item.kind == "translated_text" and sname == "body") else (default, default)
@@ -483,10 +521,15 @@ def text_item_style_issues(
     return issues
 
 
-def validate_plan_style_policy(plan: PageRenderPlan, *, styles: dict[str, TextStyle] | None = None) -> list[str]:
+def validate_plan_style_policy(
+    plan: PageRenderPlan, *, styles: dict[str, TextStyle] | None = None, check_heading_purity: bool = True,
+) -> list[str]:
     classes = {e.block_id: e.classification for e in plan.coverage}
     return [f"page {plan.page_num} item {it.source_ids} {msg}" for it in plan.items
-            for _, msg in text_item_style_issues(it, {classes[s] for s in it.source_ids if s in classes}, styles=styles)]
+            for _, msg in text_item_style_issues(
+                it, {classes[s] for s in it.source_ids if s in classes},
+                styles=styles, check_heading_purity=check_heading_purity,
+            )]
 
 
 def validate_plan_text_fit(plan: PageRenderPlan, fitz=None, *, styles: dict[str, TextStyle] | None = None) -> list[str]:
@@ -498,13 +541,13 @@ def validate_plan_text_fit(plan: PageRenderPlan, fitz=None, *, styles: dict[str,
 
 
 def validate_plan_drawn_geometry(plan: PageRenderPlan, page_size, fitz=None, *, styles: dict[str, TextStyle] | None = None) -> list[str]:
-    """Check actual drawn line widths against protected images and right page boundary."""
+    """Check actual drawn line widths/heights against protected images and page boundaries."""
     fitz = fitz or load_fitz()
     images = [it for it in plan.items if it.kind == "original_image_clip"]
-    w_page, _ = page_size
+    w_page, h_page = page_size
     errors = []
     for it in plan.items:
-        if it.kind != "translated_text" or not it.text.strip():
+        if it.kind not in TEXT_RENDER_KINDS or not it.text.strip():
             continue
         st = text_style(it.style_name or "body", styles)
         lines, size, fit, _ = fit_text_box(fitz, it.text, it.bbox[2] - it.bbox[0], it.bbox[3] - it.bbox[1], st, it.font_size)
@@ -513,17 +556,21 @@ def validate_plan_drawn_geometry(plan: PageRenderPlan, page_size, fitz=None, *, 
         y, lh = it.bbox[1] + size, size * fit[0]
         for line in lines:
             if line == []:
-                y += lh + fit[1]
+                y += fit[1]
                 continue
             lw = sum(pdf_token_width(fitz, run, size, style=st) for run in line)
             lbox = (it.bbox[0], y - size * 0.85, it.bbox[0] + lw, y + size * 0.15)
-            if lbox[2] > w_page + 6.0:
+            if it.kind == "translated_text" and lbox[2] > w_page + 6.0:
                 errors.append(f"page {plan.page_num} text {it.source_ids} drawn line exceeds page width ({lbox[2]:.1f} > {w_page:.1f})")
                 break
-            la = max(1.0, bbox_area(lbox))
-            for img in images:
-                if bbox_overlap_height(lbox, img.bbox) > 2.5 and bbox_overlap_area(lbox, img.bbox) > la * 0.08:
-                    errors.append(f"page {plan.page_num} text {it.source_ids} drawn line overlaps protected {img.source_ids}")
-                    break
+            if lbox[3] > h_page + 1.0:
+                errors.append(f"page {plan.page_num} text {it.source_ids} drawn line exceeds page height ({lbox[3]:.1f} > {h_page:.1f})")
+                break
+            if it.kind == "translated_text":
+                la = max(1.0, bbox_area(lbox))
+                for img in images:
+                    if bbox_overlap_height(lbox, img.bbox) > 2.5 and bbox_overlap_area(lbox, img.bbox) > la * 0.08:
+                        errors.append(f"page {plan.page_num} text {it.source_ids} drawn line overlaps protected {img.source_ids}")
+                        break
             y += lh
     return errors

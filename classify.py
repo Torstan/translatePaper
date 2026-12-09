@@ -5,7 +5,7 @@ HEURISTIC_HEADING_MAX_CHARS = 120
 HEADING_NUMBER_TITLE_MAX_GAP_PT = 90.0
 NORMAL_TRANSLATED_CLASSES = {"body", "heading", "subheading", "title", "caption", "footnote"}
 ENGLISH_FUNCTION_WORDS = frozenset(
-    "a an and are as be because by can for from has have if in is it not of on or that the their then there this to we which with".split()
+    "a an and are as be because by can for from has have if in is it not of on or that the their then there this to we where which with".split()
 )
 STRUCTURAL_ALL_CAPS_HEADINGS = {
     "ABSTRACT", "ACKNOWLEDGEMENTS", "ACKNOWLEDGMENTS", "APPENDIX", "BACKGROUND", "BIBLIOGRAPHY", "CONCLUSION",
@@ -116,7 +116,7 @@ def contains_visual_caption(text: str, *, block=None) -> bool:
 
 
 def is_standalone_equation_label(text: str) -> bool:
-    return bool(re.fullmatch(r"\(\d{1,2}\)", re.sub(r"\s+", "", normalize_text(text))))
+    return bool(re.fullmatch(r"[.,;]?\(\d{1,3}\)", re.sub(r"\s+", "", normalize_text(text))))
 
 
 def is_formula_like(text: str) -> bool:
@@ -124,10 +124,10 @@ def is_formula_like(text: str) -> bool:
     if not s or _URL_RE.fullmatch(s):
         return False
     compact = re.sub(r"\s+", "", s)
-    if re.fullmatch(r"\(\d{1,2}\)|i[∈e]s", compact.lower()) or "argmin" in compact.lower():
+    if re.fullmatch(r"[.,;]?\(\d{1,3}\)|i[∈e]s", compact.lower()) or "argmin" in compact.lower():
         return True
     symbols, words = len(re.findall(r"[=+\-−*/_|{}()[\]<>≤≥∈∉∑Σαβγπσϕφμ]", compact)), len(re.findall(r"[A-Za-z]{3,}", s))
-    return not (words >= 3 and re.search(r"\bis\b", s, flags=re.I) and symbols <= 4) and len(compact) >= 8 and symbols >= 3 and words <= 3
+    return not (words >= 3 and re.search(r"(?<![A-Za-z])is(?![A-Za-z])", s, flags=re.I) and symbols <= 4) and len(compact) >= 8 and symbols >= 3 and words <= 3
 
 
 def is_code_like_line(line: str) -> bool:
@@ -154,15 +154,19 @@ def is_code_line_number_block(text: str) -> bool:
     return 0 < len(lines) <= 20 and all(re.fullmatch(r"\d{1,3}", ln) for ln in lines)
 
 
-def is_formula_or_code_block(text: str) -> bool:
+def is_formula_or_code_block(text: str, *, block=None) -> bool:
     s = normalize_text(text)
     if not s:
         return False
     if is_code_listing_block(s) or is_formula_like(s):
         return True
+    if is_prose_row_text(s):
+        return False
+    if block is not None and block.get("has_math_font") and not is_visual_caption(s, block=block) and not is_heading_text(s, block=block):
+        return True
     symbols, words = len(re.findall(r"[=^∀∃<>≤≥∧∨()[\],]", s)), len(re.findall(r"[A-Za-z]{2,}", s))
     return (not ((len(s) > 120 and words >= 12) or (words >= 2 and not re.search(r"[=^∀∃<>≤≥∧∨]", s))
-                 or (words >= 4 and re.search(r"\bis\b", s, flags=re.I) and symbols <= 7))
+                 or (words >= 4 and re.search(r"(?<![A-Za-z])is(?![A-Za-z])", s, flags=re.I) and symbols <= 7))
             and symbols >= 3 and len(re.findall(r"[A-Za-z]", s)) <= max(30, len(s) * 0.8))
 
 
@@ -177,13 +181,26 @@ def is_numeric_metric_cell(text: str) -> bool:
                 or re.search(r"\d+(?:\.\d+)?\s*[x×]", s, flags=re.I))
 
 
+_INLINE_PROSE_FUNC_RE = re.compile(
+    r"(?<![A-Za-z])(?:" + "|".join(sorted(ENGLISH_FUNCTION_WORDS | {"let"})) + r")(?![A-Za-z])",
+    flags=re.I,
+)
+_STRUCTURAL_EXEMPT_HEADER_RE = re.compile(r"(?i)appendix|references|bibliography|abstract|introduction|acknowledg(?:e)?ments?")
+
+
+def _is_inline_math_prose_sentence(text: str) -> bool:
+    if len(latin_words(text)) < 5 or re.search(r":=|;|::|->|<<|>>|#include", text):
+        return False
+    return len(_INLINE_PROSE_FUNC_RE.findall(text)) >= 2 and bool(re.search(r"[:.!?]\s*$", text))
+
+
 def is_prose_row_text(text: str) -> bool:
     s = normalize_text(text)
     if not s or is_code_line_number_block(s):
         return False
     lines = _nonempty_lines(s)
     if len(lines) <= 2 and all(is_code_like_line(ln) for ln in lines):
-        return False
+        return _is_inline_math_prose_sentence(s)
     return (cjk_char_count(s) >= 4 or (len(latin_words(s)) >= 5 and english_function_word_count(s) >= 1)
             or bool(re.match(r"(?i)^\s*(?:proof|theorem|lemma|corollary|claim|because|therefore|first|second|now|we|the)\b", s)))
 
@@ -307,19 +324,48 @@ def apply_reference_continuation(blocks, classes: dict[str, str], in_reference_s
     return classes, ("reference" in classes.values() and not starts_new_section), force_ref
 
 
-def is_running_header_fragment(block) -> bool:
+def _strip_running_page_number(text: str, page_num: int | None = None) -> tuple[str, bool]:
+    flat = " ".join(normalize_text(text).split())
+    if not flat:
+        return "", False
+    for pat, body_idx, num_idx in (
+        (r"^(\d{1,4})\s+(.+)$", 2, 1),
+        (r"^(.+?)\s+(\d{1,4})$", 1, 2),
+    ):
+        if m := re.match(pat, flat):
+            body, num_str = m.group(body_idx).strip(), m.group(num_idx)
+            if body and not is_page_number(body):
+                return body, (page_num is not None and int(num_str) == page_num)
+    return flat, False
+
+
+def _is_protected_structural_header(block: dict, text: str) -> bool:
+    return bool(
+        (block.get("is_bold") and float(block.get("font_size") or 0) >= 11.5)
+        or _STRUCTURAL_EXEMPT_HEADER_RE.fullmatch(text)
+    )
+
+
+def is_running_header_fragment(block, *, body_font_size: float | None = None) -> bool:
     t = normalize_text(block.get("text", ""))
-    if not t:
+    if not t or _is_protected_structural_header(block, t):
         return False
-    if block.get("is_bold") and float(block.get("font_size") or 0) >= 11.5:
-        return False
-    if re.fullmatch(r"(?i)appendix|references|bibliography|abstract|introduction|acknowledg(?:e)?ments?", t):
-        return False
-    return block.get("page", 1) > 1 and block["yMin"] < 62.0 and (block["yMax"] - block["yMin"]) <= 28.0 and len(t) <= 140 and bool(is_page_number(t) or _HEADER_TITLE_RE.fullmatch(t))
+    if block.get("is_running_header"):
+        return True
+    page = block.get("page", 1)
+    h = block["yMax"] - block["yMin"]
+    if page > 1 and block["yMin"] < 62.0 and h <= 28.0 and len(t) <= 140 and bool(is_page_number(t) or _HEADER_TITLE_RE.fullmatch(t)):
+        return True
+    if page > 1 and block["yMin"] <= 70.0 and h <= 24.0 and len(t) <= 150 and not block.get("is_bold"):
+        stripped, matches_page = _strip_running_page_number(t, page)
+        fsize = float(block.get("font_size") or 0.0)
+        if matches_page and stripped and body_font_size and 0 < fsize <= body_font_size - 0.8:
+            return True
+    return False
 
 
-def _is_header_footer_block(block, text: str) -> bool:
-    if re.sub(r"\s+", "", text.lower()) == "checkforupdates" or is_running_header_fragment(block):
+def _is_header_footer_block(block, text: str, *, body_font_size: float | None = None) -> bool:
+    if re.sub(r"\s+", "", text.lower()) == "checkforupdates" or is_running_header_fragment(block, body_font_size=body_font_size):
         return True
     page = block.get("page", 1)
     if page == 1 and block["yMin"] <= 72.0 and len(text) <= 180:
@@ -329,16 +375,59 @@ def _is_header_footer_block(block, text: str) -> bool:
     return page > 1 and block["yMin"] > 700.0 and len(text) <= 40 and bool(re.fullmatch(r"[A-Z][A-Z0-9&./-]{1,16}\s+20\d{2}", text))
 
 
-def mark_running_headers(pages, lines_by_page=None):
-    """Attach source evidence before cleaning merged header/body blocks."""
+def _estimate_body_font_size(pages) -> float | None:
+    counts: dict[float, int] = {}
+    for _, blocks in pages:
+        for b in blocks:
+            sz = float(b.get("font_size") or 0.0)
+            if sz > 0 and not b.get("is_bold") and not b.get("is_rotated"):
+                n = len(normalize_text(b.get("text", "")))
+                if n >= 45:
+                    key = round(sz, 1)
+                    counts[key] = counts.get(key, 0) + n
+    return max(counts.items(), key=lambda kv: kv[1])[0] if counts else None
+
+
+def _running_header_band_key(pnum: int, block: dict, page_h: float, body_font_size: float | None = None) -> tuple[str, int, str] | None:
+    if pnum <= 1 or (block["yMax"] - block["yMin"]) > 28.0:
+        return None
+    t = normalize_text(block.get("text", ""))
+    if not t or len(t) > 160 or _is_protected_structural_header(block, t):
+        return None
+    top_lim = min(70.0, page_h * 0.095)
+    bot_lim = max(page_h - 60.0, page_h * 0.915)
+    band = "top" if block["yMin"] <= top_lim else "bot" if block["yMin"] >= bot_lim else ""
+    if not band:
+        return None
+    stripped, has_page_num = _strip_running_page_number(t, pnum)
+    if not stripped or is_page_number(stripped):
+        return None
+    fsize = float(block.get("font_size") or 0.0)
+    if body_font_size and fsize > 0:
+        if block.get("is_bold") and fsize >= body_font_size - 0.2:
+            return None
+        extreme_margin = (band == "top" and block["yMin"] < 62.0) or (band == "bot" and block["yMin"] >= page_h - 45.0)
+        if fsize > body_font_size - 0.5 and not has_page_num and not extreme_margin:
+            return None
+    return (band, round(block["yMin"] / 6.0), stripped.lower())
+
+
+def mark_running_headers(pages, lines_by_page=None, page_sizes=None):
+    """Attach source evidence for merged header/body blocks and repeating margin headers/footers."""
     seen: dict[str, set[int]] = {}
+    band_seen: dict[tuple[str, int, str], set[int]] = {}
+    body_sz = _estimate_body_font_size(pages)
     for pnum, blocks in pages:
+        page_h = float((page_sizes or {}).get(pnum, (612.0, 792.0))[1])
         for b in blocks:
             lines = normalize_text(b.get("text", "")).splitlines()
             if pnum > 1 and b["yMin"] < 62 and lines and (is_page_number(lines[0]) or _HEADER_TITLE_RE.fullmatch(lines[0])):
                 seen.setdefault(lines[0], set()).add(pnum)
+            if (bkey := _running_header_band_key(pnum, b, page_h, body_sz)) is not None:
+                band_seen.setdefault(bkey, set()).add(pnum)
     result = []
     for pnum, blocks in pages:
+        page_h = float((page_sizes or {}).get(pnum, (612.0, 792.0))[1])
         prows, marked = (lines_by_page or {}).get(pnum, []), []
         for b in blocks:
             lines = normalize_text(b.get("text", "")).splitlines()
@@ -350,7 +439,10 @@ def mark_running_headers(pages, lines_by_page=None):
                 if len(rows) >= 2 and normalize_text(rows[0]["text"]) == header:
                     box = rows[0]["bbox"]
                     ok |= is_running_header_fragment({"page": pnum, "yMin": box[1], "yMax": box[3], "text": header}) and rows[1]["bbox"][1] - box[3] >= max(8.0, box[3] - box[1])
-            marked.append({**b, "running_header": header} if ok else b)
+            bkey = _running_header_band_key(pnum, b, page_h, body_sz)
+            standalone_hdr = bool(bkey is not None and len(band_seen.get(bkey, ())) >= 2)
+            updated = {**b, "running_header": header} if ok else b
+            marked.append({**updated, "is_running_header": True} if standalone_hdr else updated)
         result.append((pnum, marked))
     return result
 
@@ -407,19 +499,35 @@ def joined_heading_text(text: str) -> str:
     return lines[0]
 
 
-def is_heading_text(text: str, *, block=None) -> bool:
+def is_heading_text(text: str, *, block=None, body_font_size: float | None = None) -> bool:
     lines = _nonempty_lines(text)
     if not lines:
         return False
+    has_typo = block is not None and ("is_bold" in block or "font_size" in block)
+    flat_all = " ".join(lines)
+    if has_typo and len(flat_all) > 180:
+        return False
+    if block is not None:
+        if block.get("is_running_header"):
+            return False
+        fsize = float(block.get("font_size") or 0.0)
+        if body_font_size and fsize > 0 and fsize <= body_font_size - 0.8 and not block.get("is_bold"):
+            return False
     split_prefix = len(lines) >= 2 and bool(re.fullmatch(r"(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?", lines[0])) and bool(_heading_title_line(lines[1]))
     first = f"{lines[0]} {lines[1]}" if split_prefix else lines[0]
     if not first or len(first) > HEURISTIC_HEADING_MAX_CHARS or is_reference_heading(first):
         return False
-    # Numbered list items with inline prose on line 1 (e.g. "1. Item. We identify...") are body, not headings.
-    if not split_prefix and re.match(r"^\d+\.\s+[^.\n]+[.!?]\s+[A-Z]", first):
+    # Reject run-in subsubsections and numbered list items with inline prose on line 1 (e.g. "3.2.1 Agent Modules. At the system level...").
+    if re.match(r"^\d+(?:\.\d+)*\.?\s+[^.\n]+[.!?]\s+[A-Z]", first):
         return False
-    if block is not None and block.get("is_bold") is False and not split_prefix and re.search(r"[.:]\s+[A-Z][a-z]+", first):
+    first_body = re.sub(r"^(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?\s+", "", first)
+    if block is not None and block.get("is_bold") is False and re.search(r"[.:]\s+[A-Z][a-z]+", first_body):
         return False
+    rest_lines = lines[2:] if split_prefix else lines[1:]
+    if has_typo and rest_lines and not block.get("is_bold"):
+        rest_text = " ".join(rest_lines)
+        if len(lines) >= 4 or (is_prose_row_text(rest_text) and _SENTENCE_END_RE.search(rest_text)):
+            return False
     if re.fullmatch(r"(?i)abstract|acknowledg(?:e)?ments?", first) or re.match(r"(?i)^appendix(?:\s|$)", first) or re.match(r"^\d+(?:\.\d+)+(?:[A-Z]|[I1l]/O)", re.sub(r"\s+", "", first)):
         return True
     if m := re.match(r"^\d+(?:\.\d+)*(?:\.[A-Z][A-Z0-9 /&-]{2,80}$|\.?[ \t]+(.+)$)", first):
@@ -505,13 +613,13 @@ def classify_blocks(blocks, visual_regions, *, body_font_size: float | None = No
             continue
         bid = b["id"]
         classes[bid] = (
-            "page_number" if is_page_number(text) else "header_footer" if _is_header_footer_block(b, text)
+            "page_number" if is_page_number(text) else "header_footer" if _is_header_footer_block(b, text, body_font_size=body_font_size)
             else "reference" if bid in references
-            else ("formula_region" if is_formula_or_code_block(text) else "figure_region") if bid in visual_ids
+            else ("formula_region" if is_formula_or_code_block(text, block=b) else "figure_region") if bid in visual_ids
             else "formula_region" if is_formula_like(text)
             else "caption" if is_visual_caption(text, block=b)
             else "title" if is_title_block(b, max_p1_font_size=max_p1_size)
-            else "heading" if is_heading_text(text, block=b)
+            else "heading" if is_heading_text(text, block=b, body_font_size=body_font_size)
             else "footnote" if _is_footnote_block(b, text, body_font_size)
             else "body"
         )

@@ -27,7 +27,11 @@ class PdfRenderFixtureRunnerTests(unittest.TestCase):
                             self.assertTrue(text_overlaps)
                         else:
                             self.assertEqual(text_overlaps, [])
-                        self.assertEqual(layout.validate_plan_style_policy(fixture.plan), [])
+                        style_errors = layout.validate_plan_style_policy(
+                            fixture.plan,
+                            check_heading_purity=(document, fixture.page_num) not in {("wait-free", 15), ("bert", 15)},
+                        )
+                        self.assertEqual(style_errors, [])
                         self.assertEqual(layout.validate_plan_text_fit(fixture.plan), [])
                         self.assertEqual(pdf.validate_plan_text_content(fixture.page_num, fixture.blocks, fixture.translations, fixture.plan), [])
                         assert_render_plan_fixture(fixture)

@@ -77,20 +77,29 @@ def _cluster_table_hrules(hrules: list[dict]) -> tuple[list[tuple[float, float, 
 
 def split_background_and_visual_drawings(blocks, drawings: list[dict] | None, image_boxes: list[tuple[float, float, float, float]] | None = None):
     """Separate decorative page cards/footnote rules from diagram shapes and table rule frames."""
-    if not drawings:
+    if not drawings and not image_boxes:
         return [], [], []
     texts = {b["id"]: normalize_text(b.get("text", "")) for b in blocks}
     caption_boxes = [block_bbox(b) for b in blocks if is_visual_caption(texts[b["id"]], block=b)]
     prose_blocks = [b for b in blocks if _is_large_prose(b, texts[b["id"]]) or is_title_block(b)]
+    math_boxes = [
+        block_bbox(b) for b in blocks
+        if b.get("has_math_font") or is_formula_or_code_block(texts[b["id"]], block=b)
+    ]
 
     shapes, hrules, vrules = [], [], []
-    for d in drawings:
+    for d in drawings or ():
         b = tuple(float(v) for v in d["bbox"])
         w, h = b[2] - b[0], b[3] - b[1]
         kind = d.get("kind") or ("hrule" if h <= 2.5 and w >= 24.0 else "vrule" if w <= 2.5 and h >= 16.0 else "shape")
         # Ignore tiny inline shapes embedded directly inside a figure/table caption (e.g. circled markers).
         if kind == "shape" and w <= 16.0 and h <= 16.0 and any(bbox_contains_point(cb, bbox_center(b)) for cb in caption_boxes):
             continue
+        # Ignore short horizontal math fraction bars sandwiched between numerator/denominator math blocks.
+        if kind == "hrule" and w < 160.0:
+            near_math = [mb for mb in math_boxes if horizontal_overlap(b, mb) > 0 and _boxes_near(b, mb, 4.0, 14.0)]
+            if any(mb[1] < b[1] for mb in near_math) and any(mb[3] > b[3] for mb in near_math):
+                continue
         item = {**d, "bbox": b, "kind": kind}
         if kind == "hrule":
             hrules.append(item)
@@ -151,8 +160,8 @@ def image_info_preserve_bbox(info, page_area: float):
     return (x0, y0, x1, y1)
 
 
-def merge_visual_regions(regions: list[dict]) -> list[dict]:
-    """Merge horizontally overlapping and vertically adjacent visual regions."""
+def merge_visual_regions(regions: list[dict], *, prose_boxes: list[tuple[float, float, float, float]] = ()) -> list[dict]:
+    """Merge horizontally overlapping and vertically adjacent visual regions without swallowing intervening prose."""
     merged: list[dict] = []
     for region in regions:
         cbox = tuple(float(v) for v in (region.get("source_bbox") or region["bbox"]))
@@ -162,12 +171,24 @@ def merge_visual_regions(regions: list[dict]) -> list[dict]:
             "bbox": tuple(float(v) for v in region["bbox"]),
             "drawing_backed": bool(region.get("drawing_backed")),
         }
+        def _swallows_prose(a, b) -> bool:
+            if not prose_boxes:
+                return False
+            u = bbox_union([a, b])
+            return any(
+                bbox_contains_point(u, bbox_center(pb))
+                and not bbox_contains_point(a, bbox_center(pb))
+                and not bbox_contains_point(b, bbox_center(pb))
+                for pb in prose_boxes
+            )
         target = next((
             ex for ex in merged
-            if (ex["drawing_backed"] and cur["drawing_backed"] and bbox_overlap_area(ex["bbox"], cur["bbox"]) > 0)
-            or (
-                horizontal_overlap(ex["source_bbox"], cbox) >= max(1.0, min(ex["source_bbox"][2] - ex["source_bbox"][0], cbox[2] - cbox[0])) * 0.45
-                and (vertical_overlap(ex["source_bbox"], cbox) > 0 or 0 <= max(cbox[1] - ex["source_bbox"][3], ex["source_bbox"][1] - cbox[3]) <= 10.0)
+            if not _swallows_prose(ex["source_bbox"], cbox) and (
+                (ex["drawing_backed"] and cur["drawing_backed"] and bbox_overlap_area(ex["bbox"], cur["bbox"]) > 0)
+                or (
+                    horizontal_overlap(ex["source_bbox"], cbox) >= max(1.0, min(ex["source_bbox"][2] - ex["source_bbox"][0], cbox[2] - cbox[0])) * 0.45
+                    and (vertical_overlap(ex["source_bbox"], cbox) > 0 or 0 <= max(cbox[1] - ex["source_bbox"][3], ex["source_bbox"][1] - cbox[3]) <= 10.0)
+                )
             )
         ), None)
         if target is None:
@@ -221,7 +242,13 @@ def cap_visual_bbox(region_bbox, visual_bbox, blocks, classes, visual_ids, page_
 
 def finalize_visual_regions(blocks, classes, raw_regions, page_size=None) -> list[dict]:
     """Merge adjacent clusters, pad, cap against translated prose, and absorb covered labels."""
-    by_id, merged = {b["id"]: b for b in blocks}, merge_visual_regions(raw_regions)
+    by_id = {b["id"]: b for b in blocks}
+    prose_boxes = [
+        block_bbox(b) for b in blocks
+        if classes.get(b["id"]) in NORMAL_TRANSLATED_CLASSES
+        and is_prose_row_text(normalize_text(b.get("text", "")))
+    ]
+    merged = merge_visual_regions(raw_regions, prose_boxes=prose_boxes)
     all_vids = {s for r in merged for s in r["source_ids"]}
     for r in merged:
         sids = set(r["source_ids"]) | _covered_nontranslated(blocks, classes, r["source_bbox"], all_vids)
@@ -422,11 +449,11 @@ def build_visual_regions(blocks, *, drawings: list[dict] | None = None, image_bo
         bid, text = b["id"], texts[b["id"]]
         if bid in consumed or bid in references or bid in caption_outside_drawing or not text or is_standalone_equation_label(text):
             continue
-        short_frag = "\n" not in text and len(text) <= 30 and 0 < len(latin_words(text)) <= 2 and not source_requires_chinese_translation(text)
+        short_frag = "\n" not in text and len(text) <= 30 and 0 < len(latin_words(text)) <= 2 and not source_requires_chinese_translation(text) and not b.get("has_math_font")
         caption_seed = contains_visual_caption(text, block=b) and not _is_large_prose(b, text)
         row_seed = is_numeric_metric_cell(text)
         non_prose = not (short_frag or is_heading_text(text, block=b) or _is_first_page_title_area(b, text))
-        code_seed, formula_seed = non_prose and is_code_listing_block(text), non_prose and is_formula_or_code_block(text)
+        code_seed, formula_seed = non_prose and is_code_listing_block(text), non_prose and is_formula_or_code_block(text, block=b)
         if not ((should_preserve_as_image(b) and (not short_frag or row_seed)) or caption_seed or formula_seed):
             continue
         sbox, table_seed = block_bbox(b), is_visual_caption(text, table_only=True, block=b) and caption_seed
@@ -435,7 +462,38 @@ def build_visual_regions(blocks, *, drawings: list[dict] | None = None, image_bo
             and (_is_table_member(sbox, block_bbox(o), texts[o["id"]]) or _is_visual_label(o, texts[o["id"]]))
             for o in ordered if o["id"] not in consumed
         )
-        px, py = (520.0, 110.0) if row_seed else (130.0, 28.0) if code_seed else (35.0, 18.0)
+        math_row_seed = formula_seed and bool(b.get("has_math_font"))
+        px, py = (520.0, 110.0) if row_seed else (130.0, 28.0) if code_seed else (75.0, 10.0) if math_row_seed else (35.0, 18.0)
+        prose_boxes_all = [
+            block_bbox(p) for p in ordered
+            if p["id"] not in consumed and not p.get("has_math_font")
+            and (is_prose_row_text(texts[p["id"]]) or source_requires_chinese_translation(texts[p["id"]]))
+        ]
+        col_boxes_all = [
+            block_bbox(p) for p in ordered
+            if not p.get("has_math_font") and not is_running_header_fragment(p)
+            and (block_bbox(p)[2] - block_bbox(p)[0]) >= 120.0
+        ]
+
+        def _blocked_by_prose_or_gutter(a, c, *, allow_eq_label: bool = False) -> bool:
+            u = bbox_union([a, c])
+            # Block vertical merge if a translatable prose line sits strictly between a and c.
+            if any(
+                min(a[3], c[3]) - 1.0 <= bbox_center(pb)[1] <= max(a[1], c[1]) + 1.0
+                and horizontal_overlap(u, pb) > 0
+                for pb in prose_boxes_all
+            ):
+                return True
+            # Block horizontal merge across a two-column gutter (detected by left/right column text bands).
+            gap_x = max(c[0] - a[2], a[0] - c[2])
+            if gap_x > 16.0 and not allow_eq_label:
+                lo_x, hi_x = min(a[2], c[2]), max(a[0], c[0])
+                has_left_col = any(pb[2] <= hi_x + 4.0 for pb in col_boxes_all)
+                has_right_col = any(pb[0] >= lo_x - 4.0 for pb in col_boxes_all)
+                if has_left_col and has_right_col:
+                    return True
+            return False
+
         search = (
             (sbox[0] - 260.0, sbox[1] - (140.0 if cells_above else 20.0), sbox[2] + 260.0, sbox[3] + (28.0 if cells_above else 640.0)) if table_seed
             else (sbox[0] - 180.0, sbox[1] - 60.0, sbox[2] + 180.0, sbox[3] + 28.0) if caption_seed
@@ -459,14 +517,43 @@ def build_visual_regions(blocks, *, drawings: list[dict] | None = None, image_bo
                         continue
                 group.append(o)
             elif oid == bid or (
-                not _is_heading_pair_member(o, ordered) and not is_standalone_equation_label(otext)
+                not _is_heading_pair_member(o, ordered)
+                and not (is_standalone_equation_label(otext) and not (math_row_seed and o.get("has_math_font")))
                 and not (is_heading_text(otext, block=o) and not (code_seed and is_code_line_number_block(otext)))
-                and (is_formula_or_code_block(otext) or should_preserve_as_image(o) or (code_seed and is_code_line_number_block(otext))
+                and not (formula_seed and is_prose_row_text(otext))
+                and not (math_row_seed and _blocked_by_prose_or_gutter(sbox, obox, allow_eq_label=is_standalone_equation_label(otext)))
+                and (is_formula_or_code_block(otext, block=o) or should_preserve_as_image(o) or (code_seed and is_code_line_number_block(otext))
                      or (formula_seed and len(re.sub(r"\s+", "", otext)) <= 4 and re.fullmatch(r"[A-Za-zα-ωΑ-Ω0-9∫∂√∑∏∞]+", re.sub(r"\s+", "", otext)))
                      or (len(otext) <= 140 and not is_prose_row_text(otext) and (not code_seed or horizontal_overlap(sbox, obox) > 0)
                          and (code_seed or not formula_seed)))
             ):
                 group.append(o)
+        if math_row_seed and group:
+            gbox = bbox_union([block_bbox(it) for it in group])
+            gids = {it["id"] for it in group}
+            changed = True
+            while changed:
+                changed = False
+                for o in ordered:
+                    oid, otext = o["id"], texts[o["id"]]
+                    if (
+                        oid in consumed or oid in gids or oid in references or oid in caption_outside_drawing
+                        or not otext or not o.get("has_math_font") or is_running_header_fragment(o)
+                        or _is_first_page_title_area(o, otext) or is_prose_row_text(otext)
+                        or is_heading_text(otext, block=o) or is_visual_caption(otext, block=o)
+                    ):
+                        continue
+                    obox = block_bbox(o)
+                    is_eq_lbl = is_standalone_equation_label(otext)
+                    same_band = vertical_overlap(gbox, obox) > 0 and (
+                        max(obox[0] - gbox[2], gbox[0] - obox[2]) <= (160.0 if is_eq_lbl else 75.0)
+                    )
+                    vert_adj = horizontal_overlap(gbox, obox) > 0 and 0.0 <= max(obox[1] - gbox[3], gbox[1] - obox[3]) <= 8.0
+                    if (same_band or vert_adj) and not _blocked_by_prose_or_gutter(gbox, obox, allow_eq_label=is_eq_lbl):
+                        group.append(o)
+                        gids.add(oid)
+                        gbox = bbox_union([gbox, obox])
+                        changed = True
         group = group or [b]
         consumed.update(it["id"] for it in group)
         regions.append({"source_ids": [it["id"] for it in group], "bbox": bbox_union([block_bbox(it) for it in group])})

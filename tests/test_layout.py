@@ -174,6 +174,63 @@ class LayoutModuleTests(unittest.TestCase):
             if joined:
                 self.assertNotIn(joined[0], "。，、；：！？）》】」』”’.,;:!?)]")
 
+    def test_heading_purity_math_glyph_routing_compact_breaks_and_bottom_bounds(self):
+        fitz = layout.load_fitz()
+        body_style = layout.text_style("body")
+        has_math = any(layout.Path(p).exists() for p in layout.MATH_VECTOR_FONT_PATHS)
+        expected_math = layout.MATH_VECTOR_FONT if has_math else "helv"
+        for ch in ("ℓ", "ℎ", "ˆ", "←", "→", "−", "∼", "⌈", "⌉"):
+            with self.subTest(char=ch):
+                self.assertEqual(layout.pdf_token_font_spec(ch, style=body_style)[0], expected_math)
+        self.assertEqual(layout.normalize_drawable_text("∑\ufe01"), "∑")
+
+        # C-TYPO-5: Heading style policy rejects multi-sentence / prose-length text.
+        long_heading = render_plan.RenderItem(
+            "translated_text", ["p036b0003"], (45, 240, 445, 420),
+            text="7.2 长期记忆、上下文管理与持续改进。长程任务所需的记忆超出了普通上下文窗口。智能体必须存储、检索和更新状态，同时避免矛盾积累。检索增强生成是一个强有力的基线 [24]。开放问题包括存储什么以及如何压缩总结。",
+            font_size=layout.DOCUMENT_STYLES["subheading"].font_size,
+            style_name="subheading",
+        )
+        self.assertTrue(layout.text_item_style_issues(long_heading, {"heading"}))
+        # A legitimate numbered question heading > 80 chars must not trip heading_purity.
+        q_heading = render_plan.RenderItem(
+            "translated_text", ["p001b0002"], (45, 100, 445, 130),
+            text="1. Why Do Large Language Model Agents Still Struggle with Long-Horizon Planning and Self-Correction?",
+            font_size=layout.DOCUMENT_STYLES["heading"].font_size,
+            style_name="heading",
+        )
+        self.assertEqual(layout.text_item_style_issues(q_heading, {"heading"}), [])
+
+        # C-TYPO-3: Intra-block paragraph/list breaks use compact paragraph_spacing, not full blank lines.
+        bullets = "\n".join(f"• 基准测试条目 {i}：评估智能体能力。" for i in range(1, 6))
+        _, _, fit, min_h = layout.fit_text_box(fitz, bullets, width=390.0, height=85.0, style=body_style, font_size=9.9)
+        self.assertIsNotNone(fit)
+        self.assertLess(min_h, 75.0)
+
+        # C-LAY-3: Drawn geometry rejects bottom-edge clipping past page_height.
+        bottom_clip = render_plan.PageRenderPlan(35, page_size=(486.0, 720.0), items=[
+            render_plan.RenderItem("translated_text", ["b1"], (45.0, 705.0, 440.0, 735.0),
+                                   text="第一行正文内容。\n第二行超出页面底边的内容。", font_size=9.9, style_name="body"),
+        ])
+        self.assertTrue(any("bottom" in e or "page height" in e for e in layout.validate_plan_drawn_geometry(bottom_clip, (486.0, 720.0), fitz)))
+
+        # C-LAY-2: A heading touching a following reference block still rebalances cleanly,
+        # and a bottom-adjacent overlapping pair falls back to page bottom / upward shift instead of abandoning rebalancing.
+        ref_plan = render_plan.PageRenderPlan(38, page_size=(486.0, 720.0), items=[
+            render_plan.RenderItem("original_selectable_text", ["h"], (45.8, 485.1, 185.8, 503.1), text="References", font_size=11.2, style_name="heading"),
+            render_plan.RenderItem("original_selectable_text", ["r"], (49.5, 499.5, 441.4, 540.0), text="[1] Author A. 2025. Paper.\n[2] Author B. 2026. Study.", font_size=8.0, style_name="reference"),
+        ])
+        layout.rebalance_body_text_flows(ref_plan, (486.0, 720.0), fitz=fitz)
+        self.assertEqual(render_plan.validate_plan_text_overlaps(ref_plan), [])
+
+        low_plan = render_plan.PageRenderPlan(35, page_size=(486.0, 720.0), items=[
+            render_plan.RenderItem("translated_text", ["a"], (45.0, 620.0, 440.0, 680.0), text="第一段位于页底附近的正文内容。" * 6, font_size=9.9, style_name="body"),
+            render_plan.RenderItem("translated_text", ["b"], (45.0, 665.0, 440.0, 705.0), text="第二段与前段略微重叠的正文内容。" * 5, font_size=9.9, style_name="body"),
+        ])
+        layout.rebalance_body_text_flows(low_plan, (486.0, 720.0), fitz=fitz)
+        self.assertEqual(render_plan.validate_plan_text_overlaps(low_plan), [])
+        self.assertEqual(layout.validate_plan_drawn_geometry(low_plan, (486.0, 720.0), fitz), [])
+
 
 if __name__ == "__main__":
     unittest.main()

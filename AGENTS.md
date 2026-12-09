@@ -41,9 +41,11 @@ apply to all callers.
 - Source extraction and analysis (`classify.py`, `regions.py`,
   `pipeline.extract_pdf_source`, `pipeline.analyze_page_source`) own PyMuPDF
   block/line/typography extraction (`font_size`, `is_bold`, `is_italic`,
-  `is_rotated`, `lead_bold`), vector drawing/native-image extraction, content
-  roles, drawing-backed visual/table region clustering, background card/rule
-  separation, source identity, duplicate detection, and per-page dimensions.
+  `is_rotated`, `lead_bold`, `has_math_font`), typographic splitting of merged
+  heading+body source blocks, vector drawing/native-image extraction, content
+  roles, drawing-backed visual/table/formula region clustering, background
+  card/rule separation, source identity, duplicate detection, and per-page
+  dimensions.
   Translation results, model choice, and worker count must not redefine those
   source facts. Keep source page numbers distinct from output page numbers.
 - Translation (`translation_batch.py`, `pipeline.translate_pages`) owns fixed
@@ -98,27 +100,43 @@ following document-agnostic constraints, enforced by pre-draw page validation
   levels must be strictly ordered and visually distinct:
   `title > heading > subheading > body >= caption >= reference >= footnote`
   (minimum separation `>= 0.5pt` between heading/body tiers).
-- **`C-TYPO-3` (Document-wide same-tier uniformity)**: All non-compact items of
-  a given style class (`title`, `heading`, `subheading`, `body`, `caption`,
-  `reference`, `footnote`) must share the exact same font size across every
-  page (tolerance `<= 0.01pt`). Prefer vertical flow rebalancing over per-block
-  shrinking; avoid arbitrary per-block body font drift.
+- **`C-TYPO-3` (Document-wide same-tier uniformity & compact spacing)**: All
+  non-compact items of a given style class (`title`, `heading`, `subheading`,
+  `body`, `caption`, `reference`, `footnote`) must share the exact same font
+  size across every page (tolerance `<= 0.01pt`). Intra-block paragraph/list
+  breaks use controlled `paragraph_spacing` rather than full blank-line height
+  inflation; prefer vertical flow rebalancing over per-block shrinking and avoid
+  arbitrary per-block body font drift.
 - **`C-TYPO-4` (Structural headings protected)**: Large bold banners (e.g.
   `Appendix`), multi-line numbered/lettered headings (`1\nIntroduction`,
   `2.1\n...`, `A\n...`), and `References` headings must never be dropped as
   running headers or downgraded to body/tiny reference font sizes.
+- **`C-TYPO-5` (Heading purity & running-header exclusion)**: Merged source
+  blocks containing standalone bold heading lines followed by regular body
+  lines must be split at their visual-line typographic boundary during
+  extraction. Run-in subsubsections (`3.2.1 Title. Body prose...`) and
+  multi-sentence prose blocks must classify as `body`; `validate_plan_style_policy`
+  rejects prose-length or multi-sentence `heading`/`subheading` items before
+  drawing. Repeating top/bottom margin running headers/footers on pages `> 1`
+  (including `page_num + author` and `title + page_num` bands) must classify as
+  `header_footer` and never be promoted to `heading` or `body`.
 
 ### Visual & Table Completeness (`C-VIS`)
 - **`C-VIS-1` (Composite vector/raster figures intact)**: Cluster vector
-  drawings (`page.get_drawings()` shapes/lines/arrows) with embedded raster
-  images (`get_image_info`) and internal text labels into complete
-  `original_image_clip` regions (excluding prose background cards). Never
-  split a diagram into isolated icons + floating translated labels.
-- **`C-VIS-2` (Rule-bounded tables intact)**: Preserve horizontal-rule-bounded
-  tables (e.g. booktabs rules anchored by `Table N` captions or beside figure
-  diagrams) intact as `original_image_clip` regions so column alignment and
-  rules match the original document. Independent captions outside the figure or
-  table box are translated in `caption` style.
+  drawings (`page.get_drawings()` shapes/lines/arrows) and embedded raster
+  images (`get_image_info`, including raster-only figure pages without vector
+  drawings) with internal text labels into complete `original_image_clip`
+  regions (excluding prose background cards). Never split a diagram into
+  isolated icons + floating translated labels, and always translate independent
+  figure captions outside the graphic box in `caption` style.
+- **`C-VIS-2` (Rule-bounded tables & display math intact)**: Preserve
+  horizontal-rule-bounded tables (e.g. booktabs rules anchored by `Table N`
+  captions or beside figure diagrams) and multi-line display equations
+  (including math-font vector/matrix equations anchored by `(N)` labels) intact
+  as `original_image_clip` regions. Do not cluster short equation fraction bars
+  into fake tables or absorb full prose sentences containing inline math into
+  formula regions. Independent captions outside the figure or table box are
+  translated in `caption` style.
 - **`C-VIS-3` (Rotated margin text preserved)**: Non-horizontal rotated text
   (e.g. 90-degree vertical arXiv margin stamps where `abs(dir[1]) > 0.5`) must
   be preserved in-place as `original_image_clip`, never redrawn horizontally.
@@ -134,16 +152,19 @@ following document-agnostic constraints, enforced by pre-draw page validation
 - **`C-LAY-2` (Zero text-on-text overlap)**: No two text items may
   significantly overlap on a page (covering headings, authors/affiliations,
   body, lists, captions, footnotes, and non-nested references).
-- **`C-LAY-3` (Zero page-edge clipping)**: All text lines and image clips must
-  fit within `[0, page_width] x [0, page_height]` and pass exact `fit_text_box`
-  height checks using the same wrapping and metrics as PDF drawing.
+- **`C-LAY-3` (Zero page-edge clipping)**: All text lines (checking both right
+  and bottom drawn boundaries in `layout.validate_plan_drawn_geometry`) and
+  image clips must fit within `[0, page_width] x [0, page_height]` and pass
+  exact `fit_text_box` height checks using the same wrapping and metrics as PDF
+  drawing.
 
 ### Aesthetic & CJK Typesetting (`C-AES`)
 - **`C-AES-1` (Weight, serif pairing, and glyph routing)**: Render heading
   tiers (`title`, `heading`, `subheading`) in bold sans-serif (`china-s` vector
   bold + `hebo`), and body/captions/footnotes/references in academic serif
   (`china-ss` + `tiro`), with full Latin-1 accented character support,
-  normalized Latin apostrophes, and Greek/math symbol routing to
+  normalized Latin apostrophes, invisible variation-selector cleanup, and
+  complete Greek/math/arrow/operator/letterlike symbol routing to
   `STIXTwoMath`, avoiding bulky embedded TTC font bloat.
 - **`C-AES-2` (Chinese Kinsoku & punctuation cleanup)**: Line wrapping must
   enforce Chinese punctuation avoidance (no forbidden closing/ending
@@ -153,6 +174,9 @@ following document-agnostic constraints, enforced by pre-draw page validation
 - **`C-AES-3` (Structural page decorations & page numbers)**: Redraw
   non-diagram decorative cards (e.g. shaded abstract panels) and divider rules
   behind text, and preserve clean bottom-centered page numbers.
+- **`C-AES-4` (Bibliography entry separation)**: Multi-entry reference blocks
+  must preserve per-entry line breaks (e.g. `[1]`, `[2]`, ...) while reflowing
+  soft line wraps inside each individual entry.
 
 ## Translation And Rendering Rules
 
