@@ -43,9 +43,15 @@ def main():
         ("--reasoning-effort", {"default": "low"}), ("--retries", {"type": int, "default": 3}),
         ("--force", {"action": "store_true"}), ("--retranslate", {"action": "store_true"}),
         ("--refresh-source", {"action": "store_true"}), ("--continue-on-error", {"action": "store_true"}),
+        ("--export-batches", {"action": "store_true"}), ("--translations", {"default": ""}),
     ):
         parser.add_argument(flags, **kwargs)
     args = parser.parse_args()
+
+    if args.export_batches and args.translations:
+        parser.error("--export-batches and --translations cannot be used together")
+    if (args.export_batches or args.translations) and (not args.pdf or args.source_dir):
+        parser.error("--export-batches and --translations require --pdf (single-PDF mode)")
 
     work_dir = Path(args.work_dir)
     pipeline.set_work_dir(work_dir)
@@ -57,7 +63,17 @@ def main():
     )
     if args.pdf:
         pdf_path = Path(args.pdf)
+        if args.export_batches:
+            result = pipeline.export_translation_batches(pdf_path, options, job_name=args.job_name or None)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
         out_path = Path(args.pdf_output) if args.pdf_output else pdf_path.with_name(f"{pdf_path.stem}{args.suffix}.pdf")
+        if args.translations:
+            result = pipeline.render_document_with_translations(
+                pdf_path, out_path, Path(args.translations), options, job_name=args.job_name or None,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
         pipeline.translate_document(pdf_path, out_path, options, job_name=args.job_name or None)
         return
 

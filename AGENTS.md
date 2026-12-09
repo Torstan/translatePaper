@@ -30,8 +30,12 @@ tests, fixtures in this project.
 
 See the [architecture overview](architecture.html), the [CLI and pipeline
 contracts](README.md#requirements) and the [shared validation decision](DECISIONS.md).
-The unified CLI (`translate_pdf_parallel.py`, supporting both `--pdf` and
-`--source-dir`) calls `pipeline.translate_document`. The following boundaries
+The unified CLI (`translate_pdf_parallel.py`, supporting `--pdf`,
+`--export-batches`, `--translations`, and `--source-dir`) calls
+`pipeline.translate_document`, `pipeline.export_translation_batches`, or
+`pipeline.render_document_with_translations`. The cross-agent skill under
+`skills/translate-paper/` wraps this CLI via `scripts/translate_paper.sh`
+without duplicating production code or `vendor/`. The following boundaries
 apply to all callers.
 
 - Source extraction and analysis (`classify.py`, `regions.py`,
@@ -67,10 +71,13 @@ apply to all callers.
   Non-diagram background cards and divider rules are redrawn before clips and
   text; native source images and drawing-backed visual/table regions render
   uniformly as high-resolution (`300 dpi` default) page clips.
-- Ordinary callers use `pipeline.translate_document`; internal orchestration
-  uses complete translation and final-plan operations rather than sequencing
-  internal stages. Reuse existing modules and records; add files, stage types,
-  or registries only for demonstrated responsibilities.
+- Ordinary callers use `pipeline.translate_document` (end-to-end Codex runs) or
+  the two-stage pair `pipeline.export_translation_batches` +
+  `pipeline.render_document_with_translations` (agent-direct/external
+  translations); internal orchestration uses complete translation and
+  final-plan operations rather than sequencing internal stages. Reuse existing
+  modules and records; add files, stage types, or registries only for
+  demonstrated responsibilities.
 - Cache extraction and model calls when their actual inputs justify reuse. Keep
   final plans (`page-NNN.render-plan.json`) as traceable diagnostic artifacts.
 

@@ -249,3 +249,17 @@ Alternatives considered:
 - Translating table cell contents in place: rejected because reconstructing arbitrary multi-column LaTeX tables from extracted text blocks degrades alignment and breaks visual fidelity compared to `300 dpi` vector/pixmap clips with translated Chinese table captions.
 
 Reversal cost is moderate (removing drawing extraction and reverting `derive_document_styles` to fixed `DOCUMENT_STYLES` is localized to `pipeline.py`, `regions.py`, `layout.py`, `classify.py`, and `render_pdf.py`). Revisit if a document class uses non-standard vector backgrounds that visually mimic multi-shape diagrams or requires native TTF subset embedding.
+
+## Two-stage agent-direct translation contract and repository-linked cross-agent skill
+
+Accepted 2026-12-09. Turning `translatePaper` into a global skill shared between Antigravity (`~/.agents/skills/translate-paper`) and Codex (`~/.codex/skills/translate-paper`) surfaced two constraints: (1) invoking `codex exec` as a subprocess from inside an interactive agent session duplicates LLM orchestration, requires external CLI credentials/network access, and prevents the active agent from translating batches directly or fixing a single overlong block when `text_fit_errors` trigger; (2) copying the 75 MB macOS `vendor/` PyMuPDF binaries into a standalone skill directory creates drift and bloat.
+
+Chosen design:
+1. **Shared preparation and two-stage pipeline entrypoints (`pipeline.py`, `translate_pdf_parallel.py`)**: Factor shared source/graphics/style/analysis preparation into `_prepare_document_context` and add `export_translation_batches` (`--export-batches`) and `render_document_with_translations` (`--translations <path>`), keeping existing `translate_document` and `--source-dir` Codex batch execution intact. Export writes `agent_batches/manifest.json` (keyed by `source_cache_key`) plus per-batch `page-NNN-chunk-MM.in.json` files with item roles and resume status (`completed`, `pending`, `invalid`). Import strictly validates every expected ID (batch directory `*.out.json`, single `{"items": [...]}` file, or flat `{id: translation}` file) and `source_cache_key` freshness before calling `finalize_translations` and `write_vector_pdf` with all mandatory pre-draw and document-wide constraints.
+2. **Repository-linked cross-agent skill (`skills/translate-paper/`)**: Maintain `SKILL.md`, a symlink-safe launcher (`scripts/translate_paper.sh` resolving `REPO_ROOT`, `python3.12`, `PYTHONPATH=vendor`, `/tmp/translatePaper_pycache`, and default `/tmp/translatePaper_work`), and an idempotent symlink installer (`scripts/install_skill.sh`) inside this repository as the single source of truth.
+
+Alternatives considered:
+- Wrapping only `codex exec`: rejected because it forces external `codex` CLI and network availability even when an active agent is already running in-session.
+- Self-contained skill bundling `.py` and 75 MB `vendor/`: rejected because repository fixes would not automatically propagate to the installed skill and vendored native binaries would be duplicated per client.
+
+Reversal cost is low (`export_translation_batches`, `render_document_with_translations`, the two CLI flags, and `skills/translate-paper/` are additive and isolated from `translate_document`). Revisit if cross-machine distribution requires packaging a standalone wheel or container image.

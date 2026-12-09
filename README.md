@@ -4,8 +4,9 @@ Translates English PDF papers to vector Chinese PDFs using PyMuPDF and Codex CLI
 
 ## Modules
 
-- `translate_pdf_parallel.py`: unified CLI for single-PDF (`--pdf`) and batch directory (`--source-dir` / `--target-dir`) runs with sorted summaries.
-- `pipeline.py`: shared `translate_document()` workflow, PyMuPDF source extraction, analysis, render planning, pre-draw validation, and PDF writing.
+- `translate_pdf_parallel.py`: unified CLI for single-PDF (`--pdf`), two-stage agent translation (`--export-batches` / `--translations`), and batch directory (`--source-dir` / `--target-dir`) runs with sorted summaries.
+- `pipeline.py`: shared `translate_document()`, `export_translation_batches()`, and `render_document_with_translations()` workflows, PyMuPDF source extraction, analysis, render planning, pre-draw validation, and PDF writing.
+- `skills/translate-paper/`: cross-agent skill (`SKILL.md`, symlink-safe `scripts/translate_paper.sh`, and `scripts/install_skill.sh`) shared between Antigravity (`~/.agents/skills/translate-paper`) and Codex (`~/.codex/skills/translate-paper`).
 - `translation_batch.py`: fixed batch execution, request-key resume cache, atomic incremental saves, and model retries.
 - `classify.py`: text role classification, bibliography continuation, heading pairing, and source-evidenced running-header detection.
 - `regions.py`: visual region clustering, merging, and prose-safe clip capping.
@@ -33,10 +34,29 @@ Reference entries remain in their original language; extraction line breaks are 
 
 ## Usage
 
-Single PDF:
+Single PDF (Codex CLI):
 
 ```bash
 PYTHONPATH=vendor python3.12 translate_pdf_parallel.py --pdf paper.pdf --pdf-output paper-Chinese.pdf
+```
+
+Two-stage Agent-direct translation (no `codex` CLI required):
+
+```bash
+# 1. Export per-batch input JSON and manifest
+PYTHONPATH=vendor python3.12 translate_pdf_parallel.py --pdf paper.pdf --export-batches
+
+# 2. Write <prefix>.out.json files ({"items": [{"id": "...", "translation": "..."}]})
+#    inside the reported batches_dir, then validate and render the vector PDF:
+PYTHONPATH=vendor python3.12 translate_pdf_parallel.py --pdf paper.pdf \
+  --translations work/jobs/paper/agent_batches --pdf-output paper-Chinese.pdf
+```
+
+Cross-agent Skill installation (Antigravity + Codex):
+
+```bash
+skills/translate-paper/scripts/install_skill.sh --target all
+skills/translate-paper/scripts/install_skill.sh --check
 ```
 
 Batch directory:

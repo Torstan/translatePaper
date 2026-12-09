@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -581,9 +583,7 @@ def translate_pages(selected_pages, page_size, job_paths, options: DocumentOptio
     return finalize_translations(selected_pages, translations), len({it["id"] for b in batches for it in b.items})
 
 
-def translate_document(pdf_path: Path, output_path: Path, options: DocumentOptions, *, job_name: str | None = None) -> dict:
-    if output_path.exists() and not options.overwrite:
-        return {"pdf": str(pdf_path), "output": str(output_path), "status": "skipped", "reason": "output exists; use --force to regenerate"}
+def _prepare_document_context(pdf_path: Path, options: DocumentOptions, job_name: str | None = None) -> dict:
     job_paths = build_job_paths(pdf_path, job_name)
     job_paths["job_dir"].mkdir(parents=True, exist_ok=True)
     if options.refresh_source:
@@ -604,11 +604,239 @@ def translate_document(pdf_path: Path, output_path: Path, options: DocumentOptio
         selected, pdf_size, page_sizes_by_page={p: all_sizes.get(p, pdf_size) for p, _ in selected},
         drawings_by_page=drawings_map, image_boxes_by_page=images_map, document_styles=doc_styles,
     )
-    translations, tblocks = translate_pages(selected, pdf_size, job_paths, options, analysis)
+    return {
+        "job_paths": job_paths,
+        "pdf_size": pdf_size,
+        "pages": pages,
+        "selected": selected,
+        "lines_map": lines_map,
+        "doc_styles": doc_styles,
+        "analysis": analysis,
+        "cache_key": source_cache_key(pdf_path, options.page_start, options.page_end),
+    }
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _clear_batch_artifacts(batches_dir: Path) -> None:
+    if not batches_dir.exists():
+        return
+    for pattern in ("*.in.json", "*.out.json", "manifest.json"):
+        for path in batches_dir.glob(pattern):
+            path.unlink(missing_ok=True)
+
+
+def _backup_batches_dir(batches_dir: Path) -> Path | None:
+    if not batches_dir.exists() or not any(batches_dir.glob("*.out.json")):
+        return None
+    base = batches_dir.with_name(f"{batches_dir.name}.backup-{int(time.time())}")
+    target = base
+    suffix = 1
+    while target.exists():
+        target = batches_dir.with_name(f"{base.name}-{suffix}")
+        suffix += 1
+    shutil.copytree(batches_dir, target)
+    return target
+
+
+def _validate_batch_output_file(out_path: Path, expected_ids: set[str]) -> dict[str, str]:
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    return translation_batch.validate_text_items(
+        payload, expected_ids, "translation", translation_batch.normalize_translation,
+    )
+
+
+def export_translation_batches(pdf_path: Path, options: DocumentOptions, *, job_name: str | None = None) -> dict:
+    """Extract and analyze selected pages, writing per-batch input JSON and resume manifest for Agent translation."""
+    ctx = _prepare_document_context(pdf_path, options, job_name)
+    job_paths, selected, analysis = ctx["job_paths"], ctx["selected"], ctx["analysis"]
+    batches = build_translation_batches(selected, options.batch_chars, page_size=ctx["pdf_size"], source_analysis_by_page=analysis)
+    batches_dir = job_paths["job_dir"] / "agent_batches"
+    manifest_path = batches_dir / "manifest.json"
+    expected_prefixes = [b.prefix for b in batches]
+
+    stale = False
+    if manifest_path.exists():
+        try:
+            prev = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stale = True
+        else:
+            prev_prefixes = [entry.get("prefix") for entry in prev.get("batches", [])] if isinstance(prev, dict) else None
+            stale = (
+                not isinstance(prev, dict)
+                or prev.get("source_cache_key") != ctx["cache_key"]
+                or prev.get("batch_chars") != options.batch_chars
+                or prev_prefixes != expected_prefixes
+            )
+
+    if options.retranslate:
+        _backup_batches_dir(batches_dir)
+        _clear_batch_artifacts(batches_dir)
+    elif stale:
+        _clear_batch_artifacts(batches_dir)
+
+    batches_dir.mkdir(parents=True, exist_ok=True)
+    batch_entries: list[dict] = []
+    completed = pending = invalid = 0
+    for batch in batches:
+        page_num = int(batch.prefix.split("-")[1])
+        classes = analysis[page_num].classes
+        in_path = batches_dir / f"{batch.prefix}.in.json"
+        out_path = batches_dir / f"{batch.prefix}.out.json"
+        in_items = [{"id": it["id"], "role": classes.get(it["id"], "body"), "text": it["text"]} for it in batch.items]
+        _atomic_write_json(in_path, {"prefix": batch.prefix, "page": page_num, "items": in_items})
+
+        entry = {
+            "prefix": batch.prefix,
+            "page": page_num,
+            "item_count": len(batch.items),
+            "chars": sum(len(it["text"]) for it in batch.items),
+            "input_path": str(in_path),
+            "output_path": str(out_path),
+            "status": "pending",
+        }
+        if out_path.exists():
+            try:
+                _validate_batch_output_file(out_path, {it["id"] for it in batch.items})
+            except (OSError, ValueError) as exc:
+                entry["status"] = "invalid"
+                entry["error"] = str(exc)
+                invalid += 1
+            else:
+                entry["status"] = "completed"
+                completed += 1
+        else:
+            pending += 1
+        batch_entries.append(entry)
+
+    manifest = {
+        "schema_version": 1,
+        "pdf": str(pdf_path),
+        "job_slug": job_paths["job_slug"],
+        "source_cache_key": ctx["cache_key"],
+        "page_start": options.page_start,
+        "page_end": options.page_end or len(ctx["pages"]),
+        "batch_chars": options.batch_chars,
+        "pages": len(selected),
+        "source_blocks": sum(len(p) for _, p in selected),
+        "translatable_blocks": sum(len(b.items) for b in batches),
+        "batches": batch_entries,
+    }
+    _atomic_write_json(manifest_path, manifest)
+    return {
+        **manifest,
+        "status": "exported",
+        "batches_dir": str(batches_dir),
+        "manifest_path": str(manifest_path),
+        "total_batches": len(batch_entries),
+        "completed_batches": completed,
+        "pending_batches": pending,
+        "invalid_batches": invalid,
+    }
+
+
+def _load_external_translations(
+    translations_source: Path, batches: list[translation_batch.TranslationBatch], *, expected_cache_key: str,
+) -> dict[str, str]:
+    if not translations_source.exists():
+        raise FileNotFoundError(f"translations source not found: {translations_source}")
+    expected_all_ids = {it["id"] for b in batches for it in b.items}
+
+    if translations_source.is_dir():
+        manifest_path = translations_source / "manifest.json"
+        if manifest_path.exists():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"invalid batch manifest {manifest_path}: {exc}") from exc
+            if not isinstance(manifest, dict) or manifest.get("source_cache_key") != expected_cache_key:
+                raise ValueError(
+                    f"stale batch manifest in {translations_source} (source cache key mismatch); "
+                    "re-run --export-batches before rendering"
+                )
+        raw, errors = {}, []
+        for batch in batches:
+            out_path = translations_source / f"{batch.prefix}.out.json"
+            if not out_path.exists():
+                errors.append(f"{batch.prefix}: missing output file {out_path}")
+                continue
+            try:
+                raw.update(_validate_batch_output_file(out_path, {it["id"] for it in batch.items}))
+            except (OSError, ValueError) as exc:
+                errors.append(f"{batch.prefix}: {exc}")
+        if errors:
+            raise ValueError("invalid or incomplete batch translations:\n" + "\n".join(errors))
+        return raw
+
+    try:
+        payload = json.loads(translations_source.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"failed to read translations JSON {translations_source}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"expected JSON object in {translations_source}")
+    if "items" in payload and isinstance(payload["items"], list):
+        return translation_batch.validate_text_items(
+            payload, expected_all_ids, "translation", translation_batch.normalize_translation,
+        )
+
+    missing = sorted(bid for bid in expected_all_ids if bid not in payload)
+    invalid = sorted(
+        bid for bid in expected_all_ids
+        if bid in payload and (not isinstance(payload[bid], str) or not payload[bid].strip())
+    )
+    if missing or invalid:
+        parts = []
+        if missing:
+            parts.append(f"missing={missing[:5]}")
+        if invalid:
+            parts.append(f"empty_or_invalid={invalid[:5]}")
+        raise ValueError(f"invalid translations in {translations_source}: {', '.join(parts)}")
+    return {bid: translation_batch.normalize_translation(payload[bid]) for bid in expected_all_ids}
+
+
+def render_document_with_translations(
+    pdf_path: Path, output_path: Path, translations_source: Path, options: DocumentOptions, *, job_name: str | None = None,
+) -> dict:
+    """Validate externally supplied translations, run deterministic cleanup, and render checked vector PDF."""
+    if output_path.exists() and not options.overwrite:
+        return {"pdf": str(pdf_path), "output": str(output_path), "status": "skipped", "reason": "output exists; use --force to regenerate"}
+    ctx = _prepare_document_context(pdf_path, options, job_name)
+    job_paths, selected, analysis = ctx["job_paths"], ctx["selected"], ctx["analysis"]
+    batches = build_translation_batches(selected, options.batch_chars, page_size=ctx["pdf_size"], source_analysis_by_page=analysis)
+    raw_translations = _load_external_translations(translations_source, batches, expected_cache_key=ctx["cache_key"])
+    final_translations = finalize_translations(selected, raw_translations)
+    write_vector_pdf(
+        pdf_path, output_path, selected, final_translations, options.dpi,
+        job_paths=job_paths, source_analysis_by_page=analysis, lines_by_page=ctx["lines_map"],
+        document_styles=ctx["doc_styles"],
+    )
+    return {
+        "pdf": str(pdf_path),
+        "output": str(output_path),
+        "status": "translated",
+        "job_slug": job_paths["job_slug"],
+        "pages": len(selected),
+        "source_blocks": sum(len(p) for _, p in selected),
+        "translated_blocks": len(raw_translations),
+        "plans_dir": str(job_paths["plans_dir"]),
+    }
+
+
+def translate_document(pdf_path: Path, output_path: Path, options: DocumentOptions, *, job_name: str | None = None) -> dict:
+    if output_path.exists() and not options.overwrite:
+        return {"pdf": str(pdf_path), "output": str(output_path), "status": "skipped", "reason": "output exists; use --force to regenerate"}
+    ctx = _prepare_document_context(pdf_path, options, job_name)
+    job_paths, selected, analysis = ctx["job_paths"], ctx["selected"], ctx["analysis"]
+    translations, tblocks = translate_pages(selected, ctx["pdf_size"], job_paths, options, analysis)
     write_vector_pdf(
         pdf_path, output_path, selected, translations, options.dpi,
-        job_paths=job_paths, source_analysis_by_page=analysis, lines_by_page=lines_map,
-        document_styles=doc_styles,
+        job_paths=job_paths, source_analysis_by_page=analysis, lines_by_page=ctx["lines_map"],
+        document_styles=ctx["doc_styles"],
     )
     return {"pdf": str(pdf_path), "output": str(output_path), "status": "translated", "job_slug": job_paths["job_slug"],
             "pages": len(selected), "source_blocks": sum(len(p) for _, p in selected), "translated_blocks": tblocks}
