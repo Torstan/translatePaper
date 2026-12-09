@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 import classify
+import layout
 import pipeline as pdf
 import render_pdf
 import render_plan
@@ -99,6 +100,19 @@ class ClassificationAndReferenceTests(unittest.TestCase):
         txt_ids = {s for i in plan.items if i.kind == "translated_text" for s in i.source_ids}
         self.assertEqual((ref_ids, txt_ids), ({"p012b0001", "p012b0002"}, {"p012b0003"}))
 
+    def test_reference_soft_line_breaks_reflow_without_losing_original_text(self):
+        reference = "Alice\nSmith.\nAn\nanalysis\nof\nagent\nsystems.\nJournal\nof\nTests,\n2025."
+        blocks = [
+            block("p010b0001", 10, "References", x0=70, y0=80, x1=200, y1=95),
+            block("p010b0002", 10, reference, x0=70, y0=110, x1=450, y1=135),
+            block("p010b0003", 10, "B. Jones. Another study. 2026.", x0=70, y0=140, x1=450, y1=155),
+        ]
+        plan = pdf.build_page_render_plan(10, blocks, {}, page_size=(612, 792))
+        item = next(i for i in plan.items if i.source_ids == ["p010b0002"])
+        self.assertEqual(item.kind, "original_selectable_text")
+        self.assertEqual(" ".join(item.text.split()), " ".join(reference.split()))
+        self.assertEqual(layout.validate_plan_text_fit(plan), [])
+
     def test_visual_regions_preserve_figures_tables_code_and_exclude_prose(self):
         cases = [
             ("figure_with_labels", 3, [
@@ -145,6 +159,60 @@ class ClassificationAndReferenceTests(unittest.TestCase):
             blank_plan = pdf.build_page_render_plan(2, [], {}, (100, 100), fitz=fitz, src_page=doc[1])
         self.assertEqual((len(cover_plan.items), cover_plan.items[0].fallback_reason), (1, "image_only_page"))
         self.assertEqual(blank_plan.items, [])
+
+    def test_multiline_headings_appendix_banner_and_author_affiliation_classification(self):
+        blocks = [
+            {**block("p001b0001", 1, "Dive into Claude Code:\nAgent Systems", x0=88, y0=77, x1=524, y1=120), "font_size": 18.0, "is_bold": True},
+            {**block("p001b0002", 1, "1VILA Lab, Mohamed bin Zayed University of Artificial Intelligence\n†Corresponding author", x0=88, y0=140, x1=500, y1=166), "font_size": 9.0, "is_bold": False},
+            {**block("p001b0003", 1, "1\nIntroduction", x0=71, y0=494, x1=166, y1=510), "font_size": 12.6, "is_bold": True},
+            {**block("p003b0001", 3, "2.1\nFive Values and Philosophies", x0=71, y0=115, x1=240, y1=128), "font_size": 10.5, "is_bold": True},
+            {**block("p025b0016", 25, "Table 3 summarizes the comparison across six dimensions.", x0=71, y0=586, x1=541, y1=608), "font_size": 10.0, "is_bold": False},
+            {**block("p044b0001", 44, "Appendix", x0=70, y0=57.7, x1=153, y1=81.2), "font_size": 18.2, "is_bold": True},
+            {**block("p044b0002", 44, "A\nPackage Structure", x0=71, y0=96, x1=204, y1=113), "font_size": 12.6, "is_bold": True},
+            {**block("p044b0004", 44, "A.1\nDirectory-to-Responsibility Map", x0=71, y0=150, x1=260, y1=163), "font_size": 10.5, "is_bold": True},
+            {**block("p002b0002", 2, "1. Design-space analysis. We identify recurring design questions across safety,\ncontext management, extensibility, and delegation that every coding agent must answer.", x0=85, y0=200, x1=540, y1=230), "font_size": 10.0, "is_bold": False},
+        ]
+        classes = classify.classify_blocks(blocks, [])
+        self.assertEqual(classes["p001b0001"], "title")
+        self.assertNotEqual(classes["p001b0002"], "title")
+        self.assertEqual(classes["p001b0003"], "heading")
+        self.assertEqual(layout.style_name_for_block(blocks[2], "heading"), "heading")
+        self.assertEqual(classes["p003b0001"], "heading")
+        self.assertEqual(layout.style_name_for_block(blocks[3], "heading"), "subheading")
+        self.assertEqual(classes["p025b0016"], "body")
+        self.assertEqual(classes["p044b0001"], "title")
+        self.assertEqual(classes["p044b0002"], "heading")
+        self.assertEqual(layout.style_name_for_block(blocks[6], "heading"), "heading")
+        self.assertEqual(classes["p044b0004"], "heading")
+        self.assertEqual(layout.style_name_for_block(blocks[7], "heading"), "subheading")
+        self.assertEqual(classes["p002b0002"], "body")
+
+    def test_unnumbered_url_references_continue_across_pages_until_appendix(self):
+        p38 = [
+            {**block("p038b0001", 38, "References", x0=71, y0=200, x1=160, y1=216), "font_size": 12.6, "is_bold": True},
+            {**block("p038b0002", 38, "Anthropic. Claude code overview. https://code.claude.com/docs, 2026a.", x0=71, y0=230, x1=540, y1=245), "font_size": 9.0},
+        ]
+        p39 = [
+            {**block("p039b0001", 39, "Harrison Chase. Deep agents. LangChain Blog, https://blog.langchain.com/deep-agents/, 2025.", x0=71, y0=70, x1=540, y1=90), "font_size": 9.0},
+            {**block("p039b0002", 39, "Chip Huyen. Agents. https://huyenchip.com/2025/01/07/agents.html, 2025.", x0=71, y0=100, x1=540, y1=115), "font_size": 9.0},
+            {**block("p039b0003", 39, "Michael Wooldridge. An introduction to multiagent systems. John Wiley & Sons, 2009.", x0=71, y0=125, x1=540, y1=145), "font_size": 9.0},
+        ]
+        p40 = [
+            {**block("p040b0001", 40, "Appendix", x0=70, y0=57.7, x1=153, y1=81.2), "font_size": 18.2, "is_bold": True},
+            {**block("p040b0002", 40, "A\nPackage Structure", x0=71, y0=96, x1=204, y1=113), "font_size": 12.6, "is_bold": True},
+            {**block("p040b0003", 40, "This appendix shows what each part of the package does at runtime.", x0=71, y0=124, x1=480, y1=140), "font_size": 10.0},
+        ]
+        analyses = pdf.analyze_selected_pages([(38, p38), (39, p39), (40, p40)], (612, 792))
+        self.assertEqual(analyses[38].classes["p038b0001"], "reference")
+        self.assertEqual(analyses[39].classes["p039b0001"], "reference")
+        self.assertEqual(analyses[39].classes["p039b0002"], "reference")
+        self.assertEqual(analyses[39].classes["p039b0003"], "reference")
+        self.assertEqual(analyses[40].classes["p040b0001"], "title")
+        self.assertEqual(analyses[40].classes["p040b0002"], "heading")
+        self.assertEqual(analyses[40].classes["p040b0003"], "body")
+        plan38 = pdf.build_page_render_plan(38, p38, {}, (612, 792), source_analysis=analyses[38])
+        ref_hdr = next(i for i in plan38.items if i.source_ids == ["p038b0001"])
+        self.assertEqual(ref_hdr.style_name, "heading")
 
 
 class TranslationCleanupTests(unittest.TestCase):

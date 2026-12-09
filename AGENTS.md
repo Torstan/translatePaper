@@ -36,10 +36,12 @@ apply to all callers.
 
 - Source extraction and analysis (`classify.py`, `regions.py`,
   `pipeline.extract_pdf_source`, `pipeline.analyze_page_source`) own PyMuPDF
-  block/line extraction, content roles, visual region clustering, source
-  identity, duplicate detection, and per-page dimensions. Translation results,
-  model choice, and worker count must not redefine those source facts. Keep
-  source page numbers distinct from output page numbers.
+  block/line/typography extraction (`font_size`, `is_bold`, `is_italic`,
+  `is_rotated`, `lead_bold`), vector drawing/native-image extraction, content
+  roles, drawing-backed visual/table region clustering, background card/rule
+  separation, source identity, duplicate detection, and per-page dimensions.
+  Translation results, model choice, and worker count must not redefine those
+  source facts. Keep source page numbers distinct from output page numbers.
 - Translation (`translation_batch.py`, `pipeline.translate_pages`) owns fixed
   batch construction, request-key caching, response validation, and
   deterministic text cleanup (`finalize_translations`). Downstream rendering
@@ -48,24 +50,102 @@ apply to all callers.
 - Rendering planning (`pipeline.build_page_render_plan`, `render_plan.py`)
   chooses how each source item is represented and records its source mapping
   and coverage obligation. Pure-geometry layout (`pipeline.layout_page_plan`,
-  `layout.py`) adjusts only box geometry and compact body font fit
-  (`5.0pt..9.2pt`) within fixed `DOCUMENT_STYLES`; it never rewrites, merges,
-  or splits translated text or reclassifies source content.
+  `layout.py`) uses a single document-wide source-aligned style table
+  (`layout.derive_document_styles`, falling back to `DOCUMENT_STYLES` when
+  source blocks lack font metadata) and adjusts only box geometry and bounded
+  compact body fit without rewriting, merging, or splitting translated text or
+  reclassifying source content.
 - After layout, `pipeline.validate_final_page_plan` validates coverage,
   source-image coverage, exact-once text conservation, bounds, protected
-  overlaps, layer exclusivity, text overlaps, style hierarchy, and text fit
-  before drawing. Structural errors always block drawing and leave existing
-  output PDFs unchanged.
+  overlaps, drawn-line geometry overlaps, layer exclusivity, text overlaps,
+  style hierarchy, and text fit before drawing; `pipeline.validate_document_constraints`
+  enforces cross-page font uniformity and hierarchy monotonicity before saving
+  the PDF. Structural errors always block drawing and leave existing output
+  PDFs unchanged.
 - PDF drawing (`render_pdf.py`, `pipeline.write_vector_pdf`) consumes the
   checked vector plan without inventing new content, fallbacks, or geometry.
-  Native source images are planned uniformly as page clips before layout;
-  drawing does not copy images outside the plan.
+  Non-diagram background cards and divider rules are redrawn before clips and
+  text; native source images and drawing-backed visual/table regions render
+  uniformly as high-resolution (`300 dpi` default) page clips.
 - Ordinary callers use `pipeline.translate_document`; internal orchestration
   uses complete translation and final-plan operations rather than sequencing
   internal stages. Reuse existing modules and records; add files, stage types,
   or registries only for demonstrated responsibilities.
 - Cache extraction and model calls when their actual inputs justify reuse. Keep
   final plans (`page-NNN.render-plan.json`) as traceable diagnostic artifacts.
+
+## Unified Document Constraints (Mandatory)
+
+All code, layout, classification, and rendering modifications MUST obey the
+following document-agnostic constraints, enforced by pre-draw page validation
+(`pipeline.validate_final_page_plan`) and document-wide validation
+(`pipeline.validate_document_constraints`):
+
+### Typography & Font Uniformity (`C-TYPO`)
+- **`C-TYPO-1` (Source-aligned document style table)**: Derive a single
+  document-wide style table (`layout.derive_document_styles`) from source PDF
+  block typography (`title`, `heading`, `subheading`, `body`, `caption`,
+  `footnote`, `reference`, `page_number`), falling back to `DOCUMENT_STYLES`
+  only when source blocks lack font metadata (e.g. offline JSON fixtures).
+- **`C-TYPO-2` (Strict hierarchy monotonicity)**: Across the document, heading
+  levels must be strictly ordered and visually distinct:
+  `title > heading > subheading > body >= caption >= reference >= footnote`
+  (minimum separation `>= 0.5pt` between heading/body tiers).
+- **`C-TYPO-3` (Document-wide same-tier uniformity)**: All non-compact items of
+  a given style class (`title`, `heading`, `subheading`, `body`, `caption`,
+  `reference`, `footnote`) must share the exact same font size across every
+  page (tolerance `<= 0.01pt`). Prefer vertical flow rebalancing over per-block
+  shrinking; avoid arbitrary per-block body font drift.
+- **`C-TYPO-4` (Structural headings protected)**: Large bold banners (e.g.
+  `Appendix`), multi-line numbered/lettered headings (`1\nIntroduction`,
+  `2.1\n...`, `A\n...`), and `References` headings must never be dropped as
+  running headers or downgraded to body/tiny reference font sizes.
+
+### Visual & Table Completeness (`C-VIS`)
+- **`C-VIS-1` (Composite vector/raster figures intact)**: Cluster vector
+  drawings (`page.get_drawings()` shapes/lines/arrows) with embedded raster
+  images (`get_image_info`) and internal text labels into complete
+  `original_image_clip` regions (excluding prose background cards). Never
+  split a diagram into isolated icons + floating translated labels.
+- **`C-VIS-2` (Rule-bounded tables intact)**: Preserve horizontal-rule-bounded
+  tables (e.g. booktabs rules anchored by `Table N` captions or beside figure
+  diagrams) intact as `original_image_clip` regions so column alignment and
+  rules match the original document. Independent captions outside the figure or
+  table box are translated in `caption` style.
+- **`C-VIS-3` (Rotated margin text preserved)**: Non-horizontal rotated text
+  (e.g. 90-degree vertical arXiv margin stamps where `abs(dir[1]) > 0.5`) must
+  be preserved in-place as `original_image_clip`, never redrawn horizontally.
+- **`C-VIS-4` (Crisp resolution & layer exclusivity)**: Clip visual regions at
+  high resolution (`300 dpi` default) with strict image/text layer exclusivity
+  and zero overcapture of external body prose.
+
+### Zero-Overlap & Anti-Clipping Geometry (`C-LAY`)
+- **`C-LAY-1` (Zero text-on-image overlap)**: Neither nominal text boxes nor
+  actual drawn lines (`layout.validate_plan_drawn_geometry`) may encroach on
+  protected `original_image_clip` regions (preserving the explicit selectable
+  original-text overlay contract on native background images).
+- **`C-LAY-2` (Zero text-on-text overlap)**: No two text items may
+  significantly overlap on a page (covering headings, authors/affiliations,
+  body, lists, captions, footnotes, and non-nested references).
+- **`C-LAY-3` (Zero page-edge clipping)**: All text lines and image clips must
+  fit within `[0, page_width] x [0, page_height]` and pass exact `fit_text_box`
+  height checks using the same wrapping and metrics as PDF drawing.
+
+### Aesthetic & CJK Typesetting (`C-AES`)
+- **`C-AES-1` (Weight, serif pairing, and glyph routing)**: Render heading
+  tiers (`title`, `heading`, `subheading`) in bold sans-serif (`china-s` vector
+  bold + `hebo`), and body/captions/footnotes/references in academic serif
+  (`china-ss` + `tiro`), with full Latin-1 accented character support,
+  normalized Latin apostrophes, and Greek/math symbol routing to
+  `STIXTwoMath`, avoiding bulky embedded TTC font bloat.
+- **`C-AES-2` (Chinese Kinsoku & punctuation cleanup)**: Line wrapping must
+  enforce Chinese punctuation avoidance (no forbidden closing/ending
+  punctuation at line starts; no stranded opening brackets at line ends), and
+  deterministic cleanup strips stray spaces adjacent to fullwidth CJK
+  punctuation without violating exact-once text conservation.
+- **`C-AES-3` (Structural page decorations & page numbers)**: Redraw
+  non-diagram decorative cards (e.g. shaded abstract panels) and divider rules
+  behind text, and preserve clean bottom-centered page numbers.
 
 ## Translation And Rendering Rules
 

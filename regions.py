@@ -19,8 +19,127 @@ from render_plan import (
 FULL_PAGE_IMAGE_AREA_FRACTION = 0.70
 EDGE_ICON_MAX_SIZE_PT = 40.0
 VISUAL_CLIP_PAD_X_PT, VISUAL_CLIP_PAD_Y_PT = 8.0, 3.0
+DRAWING_CLIP_PAD_X_PT, DRAWING_CLIP_PAD_Y_PT = 3.0, 3.0
 FORMULA_CLIP_PAD_X_PT, FORMULA_CLIP_PAD_Y_PT = 1.0, 0.5
 _SKIP_PROSE_CLASSES = {"page_number", "header_footer", "reference"}
+
+
+def _boxes_near(a, b, pad_x: float = 16.0, pad_y: float = 16.0) -> bool:
+    return (a[0] - pad_x) <= b[2] and (b[0] - pad_x) <= a[2] and (a[1] - pad_y) <= b[3] and (b[1] - pad_y) <= a[3]
+
+
+def _cluster_boxes(boxes: list[tuple[float, float, float, float]], pad_x: float = 16.0, pad_y: float = 16.0) -> list[tuple[float, float, float, float]]:
+    clusters = [tuple(float(v) for v in b) for b in boxes]
+    changed = True
+    while changed and len(clusters) > 1:
+        changed = False
+        merged: list[tuple[float, float, float, float]] = []
+        for box in clusters:
+            hit = next((i for i, cur in enumerate(merged) if _boxes_near(cur, box, pad_x, pad_y)), None)
+            if hit is None:
+                merged.append(box)
+            else:
+                merged[hit] = bbox_union([merged[hit], box])
+                changed = True
+        clusters = merged
+    return clusters
+
+
+def _cluster_table_hrules(hrules: list[dict]) -> tuple[list[tuple[float, float, float, float]], list[dict]]:
+    """Group parallel horizontal rules into table frames and return remaining standalone rules."""
+    if len(hrules) < 2:
+        return [], list(hrules)
+    ordered = sorted(hrules, key=lambda d: (d["bbox"][1], d["bbox"][0]))
+    groups: list[list[dict]] = []
+    for dr in ordered:
+        b = dr["bbox"]
+        bw = b[2] - b[0]
+        hit = None
+        for g in groups:
+            last = g[-1]["bbox"]
+            lw = last[2] - last[0]
+            if horizontal_overlap(last, b) >= 0.50 * min(lw, bw) and 0.0 <= b[1] - last[3] <= 165.0:
+                hit = g
+                break
+        if hit is None:
+            groups.append([dr])
+        else:
+            hit.append(dr)
+    frames, standalone = [], []
+    for g in groups:
+        box = bbox_union([d["bbox"] for d in g])
+        if len(g) >= 2 and (box[3] - box[1]) >= 18.0 and (box[2] - box[0]) >= 80.0:
+            frames.append(box)
+        else:
+            standalone.extend(g)
+    return frames, standalone
+
+
+def split_background_and_visual_drawings(blocks, drawings: list[dict] | None, image_boxes: list[tuple[float, float, float, float]] | None = None):
+    """Separate decorative page cards/footnote rules from diagram shapes and table rule frames."""
+    if not drawings:
+        return [], [], []
+    texts = {b["id"]: normalize_text(b.get("text", "")) for b in blocks}
+    caption_boxes = [block_bbox(b) for b in blocks if is_visual_caption(texts[b["id"]], block=b)]
+    prose_blocks = [b for b in blocks if _is_large_prose(b, texts[b["id"]]) or is_title_block(b)]
+
+    shapes, hrules, vrules = [], [], []
+    for d in drawings:
+        b = tuple(float(v) for v in d["bbox"])
+        w, h = b[2] - b[0], b[3] - b[1]
+        kind = d.get("kind") or ("hrule" if h <= 2.5 and w >= 24.0 else "vrule" if w <= 2.5 and h >= 16.0 else "shape")
+        # Ignore tiny inline shapes embedded directly inside a figure/table caption (e.g. circled markers).
+        if kind == "shape" and w <= 16.0 and h <= 16.0 and any(bbox_contains_point(cb, bbox_center(b)) for cb in caption_boxes):
+            continue
+        item = {**d, "bbox": b, "kind": kind}
+        if kind == "hrule":
+            hrules.append(item)
+        elif kind == "vrule":
+            vrules.append(item)
+        else:
+            shapes.append(item)
+
+    table_frames, standalone_hrules = _cluster_table_hrules(hrules)
+    img_boxes = [tuple(float(v) for v in ib) for ib in (image_boxes or ())]
+    bg_drawings: list[dict] = []
+    visual_shapes: list[dict] = []
+    for sh in shapes:
+        b = sh["bbox"]
+        w, h = b[2] - b[0], b[3] - b[1]
+        is_card = (
+            w >= 200.0 and h >= 120.0 and sh.get("fill") is not None
+            and any(bbox_contains_point(b, bbox_center(block_bbox(pb))) for pb in prose_blocks)
+            and sum(1 for o in shapes if o is not sh and bbox_contains_point(b, bbox_center(o["bbox"]))) < 3
+            and sum(1 for ib in img_boxes if bbox_contains_point(b, bbox_center(ib))) == 0
+        )
+        if is_card:
+            bg_drawings.append(sh)
+        else:
+            visual_shapes.append(sh)
+
+    # Standalone hrules far from visual shapes/tables belong to background decorations (footnote/disclaimer rules).
+    vis_boxes = [s["bbox"] for s in visual_shapes] + [v["bbox"] for v in vrules] + img_boxes
+    kept_table_or_vis_hrules = []
+    for hr in standalone_hrules:
+        if any(_boxes_near(hr["bbox"], vb, 12.0, 14.0) for vb in vis_boxes):
+            kept_table_or_vis_hrules.append(hr["bbox"])
+        else:
+            bg_drawings.append(hr)
+
+    visual_primitives = vis_boxes + kept_table_or_vis_hrules
+    graphic_clusters = _cluster_boxes(visual_primitives, pad_x=18.0, pad_y=16.0) if visual_primitives else []
+    # Merge any table frames that touch/overlap graphic clusters (e.g. code+table figures), keep separate tables distinct.
+    combined_clusters = list(graphic_clusters)
+    final_tables = []
+    for tf in table_frames:
+        hit = next((i for i, gc in enumerate(combined_clusters) if _boxes_near(gc, tf, 16.0, 14.0)), None)
+        if hit is not None:
+            combined_clusters[hit] = bbox_union([combined_clusters[hit], tf])
+        else:
+            final_tables.append(tf)
+    # Re-cluster after absorbing touching table frames.
+    combined_clusters = _cluster_boxes(combined_clusters, pad_x=16.0, pad_y=14.0) if combined_clusters else []
+    return bg_drawings, combined_clusters, final_tables
 
 
 def image_info_preserve_bbox(info, page_area: float):
@@ -37,17 +156,26 @@ def merge_visual_regions(regions: list[dict]) -> list[dict]:
     merged: list[dict] = []
     for region in regions:
         cbox = tuple(float(v) for v in (region.get("source_bbox") or region["bbox"]))
-        cur = {"source_ids": sorted({str(s) for s in region.get("source_ids", [])}), "source_bbox": cbox, "bbox": tuple(float(v) for v in region["bbox"])}
+        cur = {
+            "source_ids": sorted({str(s) for s in region.get("source_ids", [])}),
+            "source_bbox": cbox,
+            "bbox": tuple(float(v) for v in region["bbox"]),
+            "drawing_backed": bool(region.get("drawing_backed")),
+        }
         target = next((
             ex for ex in merged
-            if horizontal_overlap(ex["source_bbox"], cbox) >= max(1.0, min(ex["source_bbox"][2] - ex["source_bbox"][0], cbox[2] - cbox[0])) * 0.45
-            and (vertical_overlap(ex["source_bbox"], cbox) > 0 or 0 <= max(cbox[1] - ex["source_bbox"][3], ex["source_bbox"][1] - cbox[3]) <= 10.0)
+            if (ex["drawing_backed"] and cur["drawing_backed"] and bbox_overlap_area(ex["bbox"], cur["bbox"]) > 0)
+            or (
+                horizontal_overlap(ex["source_bbox"], cbox) >= max(1.0, min(ex["source_bbox"][2] - ex["source_bbox"][0], cbox[2] - cbox[0])) * 0.45
+                and (vertical_overlap(ex["source_bbox"], cbox) > 0 or 0 <= max(cbox[1] - ex["source_bbox"][3], ex["source_bbox"][1] - cbox[3]) <= 10.0)
+            )
         ), None)
         if target is None:
             merged.append(cur)
         else:
             target["source_ids"] = sorted(set(target["source_ids"]) | set(cur["source_ids"]))
             target["source_bbox"], target["bbox"] = bbox_union([target["source_bbox"], cbox]), bbox_union([target["bbox"], cur["bbox"]])
+            target["drawing_backed"] = target["drawing_backed"] or cur["drawing_backed"]
     return merged
 
 
@@ -97,8 +225,16 @@ def finalize_visual_regions(blocks, classes, raw_regions, page_size=None) -> lis
     all_vids = {s for r in merged for s in r["source_ids"]}
     for r in merged:
         sids = set(r["source_ids"]) | _covered_nontranslated(blocks, classes, r["source_bbox"], all_vids)
-        sbox = bbox_union([block_bbox(by_id[s]) for s in sids if s in by_id] or [r["source_bbox"]])
-        px, py = (FORMULA_CLIP_PAD_X_PT, FORMULA_CLIP_PAD_Y_PT) if {classes.get(s, "figure_region") for s in sids} <= {"formula_region"} else (VISUAL_CLIP_PAD_X_PT, VISUAL_CLIP_PAD_Y_PT)
+        base_boxes = [block_bbox(by_id[s]) for s in sids if s in by_id]
+        if r.get("drawing_backed"):
+            base_boxes.append(r["source_bbox"])
+        sbox = bbox_union(base_boxes or [r["source_bbox"]])
+        if r.get("drawing_backed"):
+            px, py = DRAWING_CLIP_PAD_X_PT, DRAWING_CLIP_PAD_Y_PT
+        elif {classes.get(s, "figure_region") for s in sids} <= {"formula_region"}:
+            px, py = FORMULA_CLIP_PAD_X_PT, FORMULA_CLIP_PAD_Y_PT
+        else:
+            px, py = VISUAL_CLIP_PAD_X_PT, VISUAL_CLIP_PAD_Y_PT
         expanded = clamp_bbox((sbox[0] - px, sbox[1] - py, sbox[2] + px, sbox[3] + py), page_size) if page_size else sbox
         rbox = cap_visual_bbox(sbox, expanded, blocks, classes, all_vids | sids, page_size) if page_size else sbox
         sids |= _covered_nontranslated(blocks, classes, rbox, all_vids | sids)
@@ -177,6 +313,10 @@ def _expand_diagram_regions(ordered, texts, regions: list[dict]) -> list[dict]:
     while regions:
         added = False
         for r in sorted(regions, key=lambda it: (it["bbox"][1], it["bbox"][0])):
+            # Code blocks are not diagrams: distant labels above them can belong
+            # to another column, and merging them can cut the code out of a clip.
+            if any(is_code_listing_block(texts[sid]) for sid in r["source_ids"]):
+                continue
             rb = r["bbox"]
             above = [b for b in ordered if b["id"] not in used and not _is_heading_pair_member(b, ordered) and _is_visual_label(b, texts[b["id"]])
                      and (bx := block_bbox(b))[3] <= rb[1] + 8.0 and rb[1] - bx[3] <= 100.0 and horizontal_overlap(rb, bx) >= min(4.0, max(0.5, (bx[2] - bx[0]) * 0.5))]
@@ -190,22 +330,106 @@ def _expand_diagram_regions(ordered, texts, regions: list[dict]) -> list[dict]:
     return regions
 
 
-def build_visual_regions(blocks) -> list[dict]:
+def _absorb_blocks_for_drawing_region(cluster_box, ordered, texts, consumed, references, *, is_table: bool = False):
+    """Collect text blocks belonging to a drawing-backed diagram or rule-bounded table."""
+    pad_x, pad_y = (6.0, 4.0) if is_table else (8.0, 6.0)
+    expanded = (cluster_box[0] - pad_x, cluster_box[1] - pad_y, cluster_box[2] + pad_x, cluster_box[3] + pad_y)
+    member_ids: list[str] = []
+    member_boxes = [cluster_box]
+    for b in ordered:
+        bid, text = b["id"], texts[b["id"]]
+        if bid in consumed or bid in references or not text or is_page_number(text) or is_running_header_fragment(b):
+            continue
+        if is_visual_caption(text, block=b) or is_title_block(b) or is_heading_text(text, block=b):
+            continue
+        box = block_bbox(b)
+        inside = bbox_contains_point(expanded, bbox_center(box)) or (bbox_area(box) > 0 and bbox_overlap_area(box, expanded) >= bbox_area(box) * 0.35)
+        if inside:
+            if not is_table and _is_large_prose(b, text) and (box[2] - box[0]) >= 340.0 and box[1] > cluster_box[3] - 4.0:
+                continue
+            member_ids.append(bid)
+            member_boxes.append(box)
+    rbox = bbox_union(member_boxes)
+    # Absorb short diagram/table labels immediately adjacent to the graphic/table frame (e.g., column headers or node labels).
+    changed = True
+    while changed:
+        changed = False
+        for b in ordered:
+            bid, text = b["id"], texts[b["id"]]
+            if bid in consumed or bid in member_ids or bid in references or not text or is_page_number(text) or is_running_header_fragment(b):
+                continue
+            if is_visual_caption(text, block=b) or is_title_block(b) or is_heading_text(text, block=b):
+                continue
+            if _is_large_prose(b, text) or is_prose_row_text(text):
+                continue
+            box = block_bbox(b)
+            w, h = box[2] - box[0], box[3] - box[1]
+            near_above = 0.0 <= rbox[1] - box[3] <= 18.0 and horizontal_overlap(rbox, box) >= min(w, rbox[2] - rbox[0]) * 0.35
+            near_below = not is_table and 0.0 <= box[1] - rbox[3] <= 18.0 and horizontal_overlap(rbox, box) >= min(w, rbox[2] - rbox[0]) * 0.35
+            near_side = not is_table and vertical_overlap(rbox, box) >= min(h, rbox[3] - rbox[1]) * 0.4 and (0.0 <= rbox[0] - box[2] <= 24.0 or 0.0 <= box[0] - rbox[2] <= 24.0)
+            if (near_above or near_below or near_side) and len(text) <= 140:
+                member_ids.append(bid)
+                rbox = bbox_union([rbox, box])
+                changed = True
+    return member_ids, rbox
+
+
+def build_visual_regions(blocks, *, drawings: list[dict] | None = None, image_boxes: list[tuple[float, float, float, float]] | None = None) -> list[dict]:
     regions, consumed, references = [], set(), reference_block_ids(blocks)
     ordered = sorted(blocks, key=lambda b: (b["yMin"], b["xMin"]))
     texts = {b["id"]: normalize_text(b.get("text", "")) for b in ordered}
+
+    # 1. Preserve rotated margin text (e.g. vertical arXiv stamps) as intact clips.
+    for b in ordered:
+        if b.get("is_rotated") and texts[b["id"]]:
+            bid = b["id"]
+            consumed.add(bid)
+            box = block_bbox(b)
+            regions.append({"source_ids": [bid], "source_bbox": box, "bbox": box, "drawing_backed": True})
+
+    # 2. Drawing- and image-backed composite figures and rule-bounded tables.
+    has_drawing_regions = False
+    if drawings or image_boxes:
+        _, graphic_clusters, table_frames = split_background_and_visual_drawings(ordered, drawings or [], image_boxes or [])
+        for box in graphic_clusters:
+            sids, rbox = _absorb_blocks_for_drawing_region(box, ordered, texts, consumed, references, is_table=False)
+            if sids or (box[2] - box[0] >= 40.0 and box[3] - box[1] >= 24.0):
+                consumed.update(sids)
+                regions.append({"source_ids": sids, "source_bbox": rbox, "bbox": rbox, "drawing_backed": True})
+                has_drawing_regions = True
+        for box in table_frames:
+            sids, rbox = _absorb_blocks_for_drawing_region(box, ordered, texts, consumed, references, is_table=True)
+            if sids:
+                consumed.update(sids)
+                regions.append({"source_ids": sids, "source_bbox": rbox, "bbox": rbox, "drawing_backed": True})
+                has_drawing_regions = True
+
+    caption_outside_drawing = set()
+    if has_drawing_regions:
+        for b in ordered:
+            bid, text = b["id"], texts[b["id"]]
+            if bid in consumed or not is_visual_caption(text, block=b):
+                continue
+            cbox = block_bbox(b)
+            if any(
+                horizontal_overlap(cbox, r["bbox"]) >= min(cbox[2] - cbox[0], r["bbox"][2] - r["bbox"][0]) * 0.30
+                and (0.0 <= cbox[1] - r["bbox"][3] <= 42.0 or 0.0 <= r["bbox"][1] - cbox[3] <= 42.0)
+                for r in regions if r.get("drawing_backed")
+            ):
+                caption_outside_drawing.add(bid)
+
     for b in ordered:
         bid, text = b["id"], texts[b["id"]]
-        if bid in consumed or bid in references or not text or is_standalone_equation_label(text):
+        if bid in consumed or bid in references or bid in caption_outside_drawing or not text or is_standalone_equation_label(text):
             continue
         short_frag = "\n" not in text and len(text) <= 30 and 0 < len(latin_words(text)) <= 2 and not source_requires_chinese_translation(text)
-        caption_seed = contains_visual_caption(text) and not _is_large_prose(b, text)
+        caption_seed = contains_visual_caption(text, block=b) and not _is_large_prose(b, text)
         row_seed = is_numeric_metric_cell(text)
-        non_prose = not (short_frag or is_heading_text(text) or _is_first_page_title_area(b, text))
+        non_prose = not (short_frag or is_heading_text(text, block=b) or _is_first_page_title_area(b, text))
         code_seed, formula_seed = non_prose and is_code_listing_block(text), non_prose and is_formula_or_code_block(text)
         if not ((should_preserve_as_image(b) and (not short_frag or row_seed)) or caption_seed or formula_seed):
             continue
-        sbox, table_seed = block_bbox(b), is_visual_caption(text, table_only=True) and caption_seed
+        sbox, table_seed = block_bbox(b), is_visual_caption(text, table_only=True, block=b) and caption_seed
         cells_above = table_seed and any(
             o["id"] != bid and sbox[1] - 180.0 <= block_bbox(o)[3] <= sbox[1] + 8.0 and horizontal_overlap(sbox, block_bbox(o)) > 0
             and (_is_table_member(sbox, block_bbox(o), texts[o["id"]]) or _is_visual_label(o, texts[o["id"]]))
@@ -220,7 +444,7 @@ def build_visual_regions(blocks) -> list[dict]:
         group = []
         for o in ordered:
             oid, otext = o["id"], texts[o["id"]]
-            if not otext or oid in consumed or is_running_header_fragment(o) or (oid != bid and (oid in references or contains_visual_caption(otext) or _is_first_page_title_area(o, otext))):
+            if not otext or oid in consumed or oid in caption_outside_drawing or is_running_header_fragment(o) or (oid != bid and (oid in references or contains_visual_caption(otext, block=o) or _is_first_page_title_area(o, otext))):
                 continue
             obox = block_bbox(o)
             if not (bbox_intersection(search, obox) is not None and bbox_contains_point(search, bbox_center(obox))):
@@ -229,20 +453,21 @@ def build_visual_regions(blocks) -> list[dict]:
                 if oid != bid:
                     if _is_heading_pair_member(o, ordered):
                         continue
-                    if obox[1] > sbox[3] + 12.0 and obox[0] <= sbox[0] + 16.0 and (is_heading_text(otext) or (obox[2] - obox[0] >= 240.0 and is_prose_row_text(otext))):
+                    if obox[1] > sbox[3] + 12.0 and obox[0] <= sbox[0] + 16.0 and (is_heading_text(otext, block=o) or (obox[2] - obox[0] >= 240.0 and is_prose_row_text(otext))):
                         break
                     if (cells_above and _is_large_prose(o, otext)) or not _is_table_member(sbox, obox, otext):
                         continue
                 group.append(o)
             elif oid == bid or (
                 not _is_heading_pair_member(o, ordered) and not is_standalone_equation_label(otext)
-                and not (is_heading_text(otext) and not (code_seed and is_code_line_number_block(otext)))
+                and not (is_heading_text(otext, block=o) and not (code_seed and is_code_line_number_block(otext)))
                 and (is_formula_or_code_block(otext) or should_preserve_as_image(o) or (code_seed and is_code_line_number_block(otext))
                      or (formula_seed and len(re.sub(r"\s+", "", otext)) <= 4 and re.fullmatch(r"[A-Za-zα-ωΑ-Ω0-9∫∂√∑∏∞]+", re.sub(r"\s+", "", otext)))
-                     or (len(otext) <= 140 and not is_prose_row_text(otext) and (code_seed or not formula_seed)))
+                     or (len(otext) <= 140 and not is_prose_row_text(otext) and (not code_seed or horizontal_overlap(sbox, obox) > 0)
+                         and (code_seed or not formula_seed)))
             ):
                 group.append(o)
         group = group or [b]
         consumed.update(it["id"] for it in group)
         regions.append({"source_ids": [it["id"] for it in group], "bbox": bbox_union([block_bbox(it) for it in group])})
-    return _expand_diagram_regions(ordered, texts, regions)
+    return regions if has_drawing_regions else _expand_diagram_regions(ordered, texts, regions)

@@ -99,6 +99,7 @@ class PageRenderPlan:
     coverage: list[CoverageSource] = field(default_factory=list)
     page_size: tuple[float, float] | None = None
     output_page_num: int | None = None
+    background_drawings: list[dict] = field(default_factory=list)
 
     @property
     def protected_boxes(self) -> list[tuple[float, float, float, float]]:
@@ -130,7 +131,7 @@ class DocumentRenderResult:
 
 
 def render_plan_to_json(plan: PageRenderPlan, validation_results: dict | list | None = None) -> dict:
-    return {
+    payload = {
         "page_num": int(plan.page_num),
         "page_size": None if plan.page_size is None else [float(v) for v in plan.page_size],
         "output_page_num": plan.output_page_num,
@@ -139,6 +140,9 @@ def render_plan_to_json(plan: PageRenderPlan, validation_results: dict | list | 
         "protected_regions": [{"bbox": [float(v) for v in box]} for box in plan.protected_boxes],
         "validation_results": [] if validation_results is None else validation_results,
     }
+    if plan.background_drawings:
+        payload["background_drawings"] = list(plan.background_drawings)
+    return payload
 
 
 def render_plan_json_dumps(plan: PageRenderPlan, validation_results: dict | list | None = None) -> str:

@@ -36,7 +36,7 @@ def main():
         ("--pdf", {"default": ""}), ("--pdf-output", {"default": ""}), ("--job-name", {"default": ""}),
         ("--source-dir", {"default": ""}), ("--target-dir", {"default": ""}), ("--work-dir", {"default": str(pipeline.TMP_ROOT)}),
         ("--include", {"action": "append", "default": []}), ("--suffix", {"default": "-Chinese"}),
-        ("--dpi", {"type": int, "default": 200}), ("--batch-chars", {"type": int, "default": 7000}),
+        ("--dpi", {"type": int, "default": 300}), ("--batch-chars", {"type": int, "default": 7000}),
         ("--document-workers", {"type": int, "default": 1}), ("--page-workers", {"type": int, "default": 2}),
         ("--page-start", {"type": int, "default": 1}), ("--page-end", {"type": int, "default": 0}),
         ("--max-documents", {"type": int, "default": 0}), ("--model", {"default": "gpt-5.5"}),

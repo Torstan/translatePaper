@@ -94,6 +94,97 @@ class GeometryAndRegionTests(unittest.TestCase):
         ])
         self.assertEqual([r["source_ids"] for r in merged], [["a", "b"], ["c"]])
 
+    def test_code_regions_keep_their_sources_when_neighboring_text_separates_them(self):
+        blocks = [
+            block("p002b0001", 2, "The surrounding paragraph is ordinary prose.", x0=80, y0=80, x1=230, y1=99),
+            block("p002b0002", 2, "value = build()\nfor item in values:\n    return item", x0=90, y0=102, x1=250, y1=166),
+            block("p002b0003", 2, "Column Header", x0=315, y0=80, x1=408, y1=89),
+            block("p002b0004", 2, "This text belongs to the adjacent column.", x0=306, y0=96, x1=489, y1=172),
+            block("p002b0005", 2, "next = step()\nfor action in items:\n    return action", x0=90, y0=168, x1=288, y1=239),
+        ]
+        analysis = pdf.analyze_page_source(2, blocks, page_size=(612, 792))
+        by_id = {b["id"]: b for b in blocks}
+        for sid in ("p002b0002", "p002b0005"):
+            with self.subTest(source=sid):
+                self.assertTrue(any(sid in r["source_ids"] and
+                                    render_plan.bbox_intersection(render_plan.block_bbox(by_id[sid]), r["bbox"]) == render_plan.block_bbox(by_id[sid])
+                                    for r in analysis.visual_regions))
+        self.assertIn("p002b0004", analysis.translatable_ids)
+
+    def test_code_region_does_not_absorb_a_distant_column_header(self):
+        blocks = [
+            block("p003b0001", 3, "Dimension\nFramework A\nFramework B", x0=105, y0=99, x1=406, y1=109),
+            block("p003b0002", 3, "This is an ordinary row of explanatory prose.", x0=99, y0=116, x1=537, y1=136),
+            block("p003b0003", 3, "runner = load()\nfor task in tasks:\n    return task", x0=366, y0=203, x1=537, y1=234),
+        ]
+        analysis = pdf.analyze_page_source(3, blocks, page_size=(612, 792))
+        code = render_plan.block_bbox(blocks[2])
+        self.assertTrue(any("p003b0003" in r["source_ids"] and render_plan.bbox_intersection(code, r["bbox"]) == code
+                            for r in analysis.visual_regions))
+        self.assertIn("p003b0002", analysis.translatable_ids)
+
+    def test_vector_diagram_table_background_card_and_rotated_stamp(self):
+        # Composite vector diagram + native icon + separate caption below.
+        fig_blocks = [
+            block("p005b0001", 5, "Agent Loop", x0=240, y0=110, x1=310, y1=140),
+            block("p005b0002", 5, "Tools", x0=360, y0=110, x1=410, y1=140),
+            block("p005b0003", 5, "Figure 1 High-level system structure of the tool.", x0=70, y0=222, x1=540, y1=248),
+            block("p005b0004", 5, "This body paragraph explains the architecture below the figure.", x0=70, y0=270, x1=540, y1=320),
+        ]
+        fig_blocks[2].update({"font_size": 9.0, "lead_bold": True})
+        fig_blocks[3].update({"font_size": 10.0})
+        fig_drawings = [
+            {"bbox": (100.0, 64.0, 510.0, 212.0), "kind": "shape", "fill": None, "stroke": (0.5, 0.5, 0.5), "width": 1.0},
+            {"bbox": (235.0, 100.0, 315.0, 150.0), "kind": "shape", "fill": (0.95, 0.95, 0.95), "stroke": (0.2, 0.2, 0.2), "width": 1.0},
+            {"bbox": (355.0, 100.0, 415.0, 150.0), "kind": "shape", "fill": (0.95, 0.95, 0.95), "stroke": (0.2, 0.2, 0.2), "width": 1.0},
+        ]
+        fig_images = [(390.0, 115.0, 410.0, 135.0)]
+        fig_analysis = pdf.analyze_page_source(5, fig_blocks, page_size=(612, 792), drawings=fig_drawings, image_boxes=fig_images)
+        fig_vids = {s for r in fig_analysis.visual_regions for s in r["source_ids"]}
+        self.assertTrue({"p005b0001", "p005b0002"} <= fig_vids)
+        self.assertNotIn("p005b0003", fig_vids)
+        self.assertIn("p005b0003", fig_analysis.translatable_ids)
+        self.assertEqual(fig_analysis.classes["p005b0003"], "caption")
+        self.assertIn("p005b0004", fig_analysis.translatable_ids)
+
+        # Booktabs horizontal rules table + separate caption above.
+        tbl_blocks = [
+            block("p004b0001", 4, "Table 1 Design principles and design-space questions.", x0=70, y0=63, x1=540, y1=84),
+            block("p004b0002", 4, "Principle", x0=72, y0=99, x1=150, y1=109),
+            block("p004b0003", 4, "Deny-first with escalation", x0=72, y0=118, x1=220, y1=138),
+            block("p004b0004", 4, "Should unrecognized actions be blocked or escalated?", x0=260, y0=118, x1=530, y1=138),
+            block("p004b0005", 4, "Body prose starts below the table rule.", x0=70, y0=220, x1=540, y1=260),
+        ]
+        tbl_blocks[0].update({"font_size": 9.0, "lead_bold": True})
+        tbl_drawings = [
+            {"bbox": (70.0, 96.0, 541.0, 96.8), "kind": "hrule", "fill": None, "stroke": (0, 0, 0), "width": 0.8},
+            {"bbox": (70.0, 112.0, 541.0, 112.5), "kind": "hrule", "fill": None, "stroke": (0, 0, 0), "width": 0.5},
+            {"bbox": (70.0, 195.0, 541.0, 195.8), "kind": "hrule", "fill": None, "stroke": (0, 0, 0), "width": 0.8},
+        ]
+        tbl_analysis = pdf.analyze_page_source(4, tbl_blocks, page_size=(612, 792), drawings=tbl_drawings)
+        tbl_vids = {s for r in tbl_analysis.visual_regions for s in r["source_ids"]}
+        self.assertTrue({"p004b0002", "p004b0003", "p004b0004"} <= tbl_vids)
+        self.assertIn("p004b0001", tbl_analysis.translatable_ids)
+        self.assertIn("p004b0005", tbl_analysis.translatable_ids)
+
+        # Page 1 shaded abstract background card + rotated arXiv margin stamp.
+        p1_blocks = [
+            block("p001b0001", 1, "Dive into Claude Code: Agent Systems", x0=88, y0=77, x1=524, y1=120),
+            block("p001b0002", 1, "This paper describes a comprehensive architecture for agentic coding systems. " * 4, x0=88, y0=180, x1=524, y1=360),
+            block("p001b0003", 1, "arXiv:2604.14228v1 [cs.SE] 14 Apr 2026", x0=11, y0=223, x1=37, y1=568),
+        ]
+        p1_blocks[0].update({"font_size": 18.0, "is_bold": True})
+        p1_blocks[1].update({"font_size": 10.0, "is_bold": False})
+        p1_blocks[2].update({"font_size": 20.0, "is_rotated": True})
+        p1_drawings = [
+            {"bbox": (70.8, 65.2, 541.2, 476.1), "kind": "shape", "fill": (0.93, 0.96, 0.99), "stroke": None, "width": 0.0},
+        ]
+        p1_analysis = pdf.analyze_page_source(1, p1_blocks, page_size=(612, 792), drawings=p1_drawings)
+        p1_vids = {s for r in p1_analysis.visual_regions for s in r["source_ids"]}
+        self.assertIn("p001b0003", p1_vids)
+        self.assertNotIn("p001b0002", p1_vids)
+        self.assertEqual(len(p1_analysis.background_drawings), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

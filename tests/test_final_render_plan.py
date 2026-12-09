@@ -126,6 +126,19 @@ class FinalRenderPlanTests(unittest.TestCase):
             self.assertEqual([p.page_size for p in result.plans], [(420, 300), (300, 300)])
             self.assertEqual([p.output_page_num for p in result.plans], [1, 2])
 
+    def test_document_constraints_reject_cross_page_font_drift_and_drawn_overlaps(self):
+        p1 = render_plan.PageRenderPlan(1, page_size=(612, 792), items=[
+            render_plan.RenderItem("translated_text", ["a"], (70, 100, 500, 130), text="第一页正文。", font_size=10.0, style_name="body"),
+        ], coverage=[render_plan.CoverageSource("a", "body")])
+        p2 = render_plan.PageRenderPlan(2, page_size=(612, 792), items=[
+            render_plan.RenderItem("translated_text", ["b"], (70, 100, 500, 130), text="第二页正文。", font_size=8.4, style_name="body"),
+        ], coverage=[render_plan.CoverageSource("b", "body")])
+        self.assertTrue(pipeline.validate_document_constraints([p1, p2]))
+        p2_ok = render_plan.PageRenderPlan(2, page_size=(612, 792), items=[
+            render_plan.RenderItem("translated_text", ["b"], (70, 100, 500, 130), text="第二页正文。", font_size=10.0, style_name="body"),
+        ], coverage=[render_plan.CoverageSource("b", "body")])
+        self.assertEqual(pipeline.validate_document_constraints([p1, p2_ok]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

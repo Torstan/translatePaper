@@ -3,7 +3,7 @@ import re
 
 HEURISTIC_HEADING_MAX_CHARS = 120
 HEADING_NUMBER_TITLE_MAX_GAP_PT = 90.0
-NORMAL_TRANSLATED_CLASSES = {"body", "heading", "subheading", "title"}
+NORMAL_TRANSLATED_CLASSES = {"body", "heading", "subheading", "title", "caption", "footnote"}
 ENGLISH_FUNCTION_WORDS = frozenset(
     "a an and are as be because by can for from has have if in is it not of on or that the their then there this to we which with".split()
 )
@@ -17,6 +17,10 @@ _SENTENCE_END_RE = re.compile(r"[.!?][\"')\]）】”’]*")
 _CAPTION_NUM = r"\d+[0-9il]*(?:[-‐‑‒–—.]\d+[0-9il]*)?"
 _CAPTION_RE = re.compile(rf"^(?:fig\.?|figure|table){_CAPTION_NUM}[:.|]")
 _TABLE_CAPTION_RE = re.compile(rf"^table{_CAPTION_NUM}[:.|]")
+_CAPTION_SPACE_RE = re.compile(r"^(?:Fig\.?|Figure|Table)\s+\d+(?:[-‐‑‒–—.]\d+)?\s+([A-Z])")
+_TABLE_CAPTION_SPACE_RE = re.compile(r"^Table\s+\d+(?:[-‐‑‒–—.]\d+)?\s+([A-Z])")
+_CAPTION_PROSE_VERB_RE = re.compile(r"^(?:Fig\.?|Figure|Table)\s+\d+(?:[-‐‑‒–—.]\d+)?\s+(?:shows?|summarizes?|lists?|compares?|presents?|illustrates?|depicts?|reports?|gives?|provides?|describes?|contrasts?|maps?|captures?)\b", flags=re.I)
+_AFFILIATION_RE = re.compile(r"(?i)\b(?:university|institute|laboratory|department|college|school|faculty|corresponding\s+author|correspondence|disclaimer|all\s+rights\s+reserved)\b|[†‡*]")
 _HEADER_TITLE_RE = re.compile(r"[A-Z][A-Za-z-]+(?:\s+[A-Z][A-Za-z-]+){0,3}")
 _REF_YEAR_RE = r"(?:18|19|20)\d{2}[a-z]?"
 _REF_VENUE_RE = re.compile(
@@ -84,18 +88,31 @@ def is_trivial_keep(text: str) -> bool:
     return not s or is_page_number(s) or bool(_URL_RE.fullmatch(s))
 
 
-def is_visual_caption(text: str, *, table_only: bool = False) -> bool:
+def is_visual_caption(text: str, *, table_only: bool = False, block=None) -> bool:
+    first = normalize_text(text).split("\n", 1)[0].strip()
+    if not first:
+        return False
     pat = _TABLE_CAPTION_RE if table_only else _CAPTION_RE
-    return bool(pat.match(re.sub(r"\s+", "", normalize_text(text).split("\n", 1)[0].lower())))
+    if pat.match(re.sub(r"\s+", "", first.lower())):
+        return True
+    space_pat = _TABLE_CAPTION_SPACE_RE if table_only else _CAPTION_SPACE_RE
+    if space_pat.match(first) and not _CAPTION_PROSE_VERB_RE.match(first):
+        if block is None or block.get("lead_bold") or float(block.get("font_size") or 0) <= 9.5:
+            return True
+    return False
 
 
-def contains_visual_caption(text: str) -> bool:
-    lines = _nonempty_lines(text.lower())
-    return any(
-        _CAPTION_RE.match(re.sub(r"\s+", "", line))
-        and (idx == 0 or (len(re.findall(r"[A-Za-z]{3,}", prefix := " ".join(lines[:idx]))) < 8 and not _SENTENCE_END_RE.search(prefix)))
-        for idx, line in enumerate(lines)
-    )
+def contains_visual_caption(text: str, *, block=None) -> bool:
+    lines = _nonempty_lines(text)
+    for idx, line in enumerate(lines):
+        if not is_visual_caption(line, block=block if idx == 0 else None):
+            continue
+        if idx == 0:
+            return True
+        prefix = " ".join(lines[:idx])
+        if len(re.findall(r"[A-Za-z]{3,}", prefix)) < 8 and not _SENTENCE_END_RE.search(prefix):
+            return True
+    return False
 
 
 def is_standalone_equation_label(text: str) -> bool:
@@ -173,7 +190,7 @@ def is_prose_row_text(text: str) -> bool:
 
 def should_preserve_as_image(block) -> bool:
     text = block.get("text", "")
-    return bool(block.get("preserve_image")) or is_visual_caption(text) or is_formula_like(text) or is_numeric_metric_cell(text)
+    return bool(block.get("preserve_image") or block.get("is_rotated")) or is_visual_caption(text, block=block) or is_formula_like(text) or is_numeric_metric_cell(text)
 
 
 def is_reference_heading(text: str) -> bool:
@@ -217,46 +234,87 @@ def looks_like_reference_item(text: str) -> bool:
     vm = _REF_VENUE_RE.search(body)
     has_venue = bool(vm and (any(sep in body[:vm.start()] for sep in (". ", "; ", ", ", ": ")) or body[:vm.start()].lower().startswith("in ")))
     has_date, has_loc = bool(re.search(rf"\b{_REF_YEAR_RE}\b", body)), bool(_REF_LOCATOR_RE.search(body))
-    return bool(body and (has_date or has_venue or has_loc)) if marker else (len(body) <= 260 and not is_prose_row_text(body) and has_venue and (has_date or has_loc))
+    has_url = bool(_URL_RE.search(body))
+    ends_with_year = bool(re.search(rf"(?:,\s*|\.\s*|\s+){_REF_YEAR_RE}\.?(?:\s+(?:Accessed|Updated|Survey|GitHub|November|October|January|February|March|April|May|June|July|August|September|December|Official|Verified)\b.*)?$", body))
+    first_seg = body.split(".", 1)[0].strip() if "." in body else ""
+    if marker:
+        return bool(body and (has_date or has_venue or has_loc or has_url))
+    if len(body) <= 520 and has_url and has_date and not is_heading_text(body):
+        return True
+    if len(body) <= 520 and ends_with_year and first_seg and (_author_looks_like_ref(first_seg) or (len(first_seg) <= 40 and bool(re.fullmatch(r"[A-Z][A-Za-z0-9.&,\s-]+", first_seg)) and "." in body[len(first_seg) + 1:])):
+        return True
+    return len(body) <= 260 and not is_prose_row_text(body) and has_venue and (has_date or has_loc)
 
 
 def block_looks_like_reference_continuation(block) -> bool:
     flat = _flatten_ref_text(block.get("text", ""))
-    if not flat or is_page_number(flat) or is_heading_text(flat) or is_visual_caption(flat) or flat.startswith(("•", "-", "–")):
+    if not flat or is_page_number(flat) or is_heading_text(flat, block=block) or is_visual_caption(flat, block=block) or flat.startswith(("•", "-", "–")):
         return False
     if len(flat) > 360 and not looks_like_reference_item(flat):
         return False
-    return bool(_REF_VENUE_RE.search(flat) or _REF_LOCATOR_RE.search(flat)
+    return bool(_REF_VENUE_RE.search(flat) or _REF_LOCATOR_RE.search(flat) or (_URL_RE.search(flat) and re.search(rf"\b{_REF_YEAR_RE}\b", flat))
                 or (len(flat) <= 260 and re.match(r"^[a-z][^.!?]{8,}[.!?]\s+(?:in|journal|proceedings|pages?)\b", flat.lower())))
+
+
+def _same_reference_column(a, b) -> bool:
+    w = min(a["xMax"] - a["xMin"], b["xMax"] - b["xMin"])
+    return abs(a["xMin"] - b["xMin"]) <= 36.0 or (w > 0 and max(0.0, min(a["xMax"], b["xMax"]) - max(a["xMin"], b["xMin"])) / w >= 0.35)
 
 
 def reference_block_ids(blocks) -> set[str]:
     ordered = sorted(blocks, key=lambda b: (b["yMin"], b["xMin"]))
     if (hy := next((b["yMin"] for b in ordered if is_reference_heading(b.get("text", ""))), None)) is not None:
         return {b["id"] for b in ordered if b["yMin"] >= hy and (t := normalize_text(b.get("text", ""))) and not is_page_number(t)}
-    seeds = [b for b in ordered if (t := normalize_text(b.get("text", ""))) and not is_page_number(t) and looks_like_reference_item(t)]
+    seeds = [b for b in ordered if (t := normalize_text(b.get("text", ""))) and not is_page_number(t) and not is_heading_text(t, block=b) and not is_title_block(b) and looks_like_reference_item(t)]
     ids = {b["id"] for b in seeds}
     for b in ordered:
         t = normalize_text(b.get("text", ""))
         if seeds and t and not is_page_number(t) and b["id"] not in ids and block_looks_like_reference_continuation(b):
-            if any(abs(b["xMin"] - s["xMin"]) <= 36.0
-                   or ((w := min(b["xMax"] - b["xMin"], s["xMax"] - s["xMin"])) > 0
-                       and max(0.0, min(b["xMax"], s["xMax"]) - max(b["xMin"], s["xMin"])) / w >= 0.35)
-                   for s in seeds):
+            if any(_same_reference_column(b, s) for s in seeds):
                 ids.add(b["id"])
     return ids
 
 
 def apply_reference_continuation(blocks, classes: dict[str, str], in_reference_section: bool):
-    top = [b for b in sorted(blocks, key=lambda b: (b["yMin"], b["xMin"])) if (t := normalize_text(b.get("text", ""))) and not is_page_number(t)][:8]
-    force_ref = in_reference_section and any(b["yMin"] <= 260.0 and (looks_like_reference_item(b.get("text", "")) or block_looks_like_reference_continuation(b)) for b in top)
+    ordered = sorted(blocks, key=lambda b: (b["yMin"], b["xMin"]))
+    non_pg = [b for b in ordered if (t := normalize_text(b.get("text", ""))) and not is_page_number(t)]
+    top = non_pg[:8]
+    starts_new_section = bool(non_pg and (
+        classes.get(non_pg[0]["id"]) in {"title", "heading"}
+        or re.match(r"(?i)^appendix\b", normalize_text(non_pg[0].get("text", "")))
+    ) and not is_reference_heading(non_pg[0].get("text", "")))
+    force_ref = in_reference_section and not starts_new_section and any(
+        b["yMin"] <= 260.0 and (looks_like_reference_item(b.get("text", "")) or block_looks_like_reference_continuation(b))
+        for b in top
+    )
     if force_ref:
-        classes = {**classes, **{bid: "reference" for bid in reference_block_ids(blocks)}}
-    return classes, ("reference" in classes.values()), force_ref
+        ref_ids = reference_block_ids(blocks)
+        ref_blocks = [b for b in non_pg if b["id"] in ref_ids]
+        stop_y = next((b["yMin"] for b in non_pg if b["id"] not in ref_ids and (
+            classes.get(b["id"]) in {"title", "heading"} or re.match(r"(?i)^appendix\b", normalize_text(b.get("text", "")))
+        ) and (not ref_blocks or any(_same_reference_column(b, s) for s in ref_blocks))), None)
+        for b in non_pg:
+            if b["id"] in ref_ids or classes.get(b["id"]) in {"page_number", "header_footer", "figure_region", "formula_region", "title", "heading"}:
+                continue
+            if stop_y is not None and b["yMin"] >= stop_y:
+                continue
+            if ref_blocks and not any(_same_reference_column(b, s) for s in ref_blocks):
+                continue
+            t = normalize_text(b.get("text", ""))
+            if not is_visual_caption(t, block=b) and not re.match(r"(?i)^appendix\b", t):
+                ref_ids.add(b["id"])
+        classes = {**classes, **{bid: "reference" for bid in ref_ids}}
+    return classes, ("reference" in classes.values() and not starts_new_section), force_ref
 
 
 def is_running_header_fragment(block) -> bool:
     t = normalize_text(block.get("text", ""))
+    if not t:
+        return False
+    if block.get("is_bold") and float(block.get("font_size") or 0) >= 11.5:
+        return False
+    if re.fullmatch(r"(?i)appendix|references|bibliography|abstract|introduction|acknowledg(?:e)?ments?", t):
+        return False
     return block.get("page", 1) > 1 and block["yMin"] < 62.0 and (block["yMax"] - block["yMin"]) <= 28.0 and len(t) <= 140 and bool(is_page_number(t) or _HEADER_TITLE_RE.fullmatch(t))
 
 
@@ -339,24 +397,57 @@ def standalone_heading_number_pairs(blocks, classes: dict[str, str] | None = Non
     return pairs
 
 
-def is_heading_text(text: str) -> bool:
-    first = normalize_text(text).split("\n", 1)[0].strip()
+def joined_heading_text(text: str) -> str:
+    """Join split number/letter heading prefix on line 1 with its title on line 2."""
+    lines = _nonempty_lines(text)
+    if not lines:
+        return ""
+    if len(lines) >= 2 and re.fullmatch(r"(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?", lines[0]) and _heading_title_line(lines[1]):
+        return f"{lines[0]} {lines[1]}"
+    return lines[0]
+
+
+def is_heading_text(text: str, *, block=None) -> bool:
+    lines = _nonempty_lines(text)
+    if not lines:
+        return False
+    split_prefix = len(lines) >= 2 and bool(re.fullmatch(r"(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?", lines[0])) and bool(_heading_title_line(lines[1]))
+    first = f"{lines[0]} {lines[1]}" if split_prefix else lines[0]
     if not first or len(first) > HEURISTIC_HEADING_MAX_CHARS or is_reference_heading(first):
+        return False
+    # Numbered list items with inline prose on line 1 (e.g. "1. Item. We identify...") are body, not headings.
+    if not split_prefix and re.match(r"^\d+\.\s+[^.\n]+[.!?]\s+[A-Z]", first):
+        return False
+    if block is not None and block.get("is_bold") is False and not split_prefix and re.search(r"[.:]\s+[A-Z][a-z]+", first):
         return False
     if re.fullmatch(r"(?i)abstract|acknowledg(?:e)?ments?", first) or re.match(r"(?i)^appendix(?:\s|$)", first) or re.match(r"^\d+(?:\.\d+)+(?:[A-Z]|[I1l]/O)", re.sub(r"\s+", "", first)):
         return True
     if m := re.match(r"^\d+(?:\.\d+)*(?:\.[A-Z][A-Z0-9 /&-]{2,80}$|\.?[ \t]+(.+)$)", first):
         return m.group(1) is None or (bool(_heading_title_line(m.group(1))) and not re.match(r"(?i)question:", m.group(1)))
+    if m := re.match(r"^[A-Z](?:\.\d+)+\.?[ \t]+(.+)$", first):
+        return bool(_heading_title_line(m.group(1)))
+    if m := re.match(r"^[A-Z]\.?[ \t]+(.+)$", first):
+        if (split_prefix or (block and block.get("is_bold"))) and _heading_title_line(m.group(1)) and len(lines) <= 2:
+            return True
     return bool(re.fullmatch(r"[A-Z][A-Z0-9 /&-]{3,80}", first)) and (2 <= len(first.split()) <= 8 or first in STRUCTURAL_ALL_CAPS_HEADINGS)
 
 
-def is_title_block(block) -> bool:
+def is_title_block(block, *, max_p1_font_size: float | None = None) -> bool:
     text = normalize_text(block.get("text", ""))
-    if block.get("page") != 1 or not text or len(text) > 180 or block["yMin"] >= 150 or re.search(r"[@]|https?://|arxiv:", text, flags=re.I) or re.search(r"[.!?][\"')\]）】”’]*\s*$", text):
+    if not text or len(text) > 180 or re.search(r"[@]|https?://|arxiv:", text, flags=re.I) or re.search(r"[.!?][\"')\]）】”’]*\s*$", text):
+        return False
+    fsize = float(block.get("font_size") or 0.0)
+    if re.fullmatch(r"(?i)appendix", text) and block.get("is_bold") and fsize >= 14.0:
+        return True
+    if block.get("page") != 1 or block["yMin"] >= 150 or _AFFILIATION_RE.search(text) or re.match(r"^\d+[A-Z]", text):
+        return False
+    if fsize > 0 and max_p1_font_size and fsize < max_p1_font_size * 0.82:
         return False
     words, lines = latin_words(text), _nonempty_lines(text)
     if (len(words) < 3 and not (block["yMin"] < 90 and len(words) >= 2)) or len(lines) > 3:
         return False
+    if fsize > 0 and block.get("is_bold"):
+        return block["yMax"] <= 185
     return (block["yMax"] <= 185 and any(len(ln) >= 24 for ln in lines)) if "\n" in text else (block["yMin"] < 120 and len(text) <= 140)
 
 
@@ -394,8 +485,21 @@ def translation_appears_untranslated(source_text: str, translated_text: str) -> 
     )
 
 
-def classify_blocks(blocks, visual_regions) -> dict[str, str]:
+def _is_footnote_block(block, text: str, body_font_size: float | None) -> bool:
+    if not body_font_size or not block.get("font_size"):
+        return False
+    fsize = float(block["font_size"])
+    if fsize > body_font_size - 0.8:
+        return False
+    if block.get("page") == 1 and (block["yMin"] <= 480.0 or block["yMin"] >= 650.0):
+        return True
+    return block["yMin"] >= 620.0
+
+
+def classify_blocks(blocks, visual_regions, *, body_font_size: float | None = None) -> dict[str, str]:
     classes, visual_ids, references = {}, {sid for r in visual_regions for sid in r["source_ids"]}, reference_block_ids(blocks)
+    p1_sizes = [float(b["font_size"]) for b in blocks if b.get("page") == 1 and b.get("font_size") and not b.get("is_rotated") and not is_page_number(b.get("text", ""))]
+    max_p1_size = max(p1_sizes) if p1_sizes else None
     for b in sorted(blocks, key=lambda item: (item["yMin"], item["xMin"])):
         if not (text := normalize_text(b.get("text", ""))):
             continue
@@ -404,7 +508,11 @@ def classify_blocks(blocks, visual_regions) -> dict[str, str]:
             "page_number" if is_page_number(text) else "header_footer" if _is_header_footer_block(b, text)
             else "reference" if bid in references
             else ("formula_region" if is_formula_or_code_block(text) else "figure_region") if bid in visual_ids
-            else "formula_region" if is_formula_like(text) else "heading" if is_heading_text(text)
-            else "title" if is_title_block(b) else "body"
+            else "formula_region" if is_formula_like(text)
+            else "caption" if is_visual_caption(text, block=b)
+            else "title" if is_title_block(b, max_p1_font_size=max_p1_size)
+            else "heading" if is_heading_text(text, block=b)
+            else "footnote" if _is_footnote_block(b, text, body_font_size)
+            else "body"
         )
     return classes

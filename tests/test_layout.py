@@ -77,6 +77,103 @@ class LayoutModuleTests(unittest.TestCase):
         self.assertLessEqual(by_id["p002b0001"].bbox[3], protected[1])
         self.assertGreaterEqual(by_id["p002b0003"].bbox[1], protected[3])
 
+    def test_layout_moves_text_away_from_native_images_when_it_still_fits(self):
+        for text_box, image_box in (
+            ((50, 100, 100, 130), (97, 100, 130, 130)),
+            ((50, 160, 150, 190), (80, 160, 94, 190)),
+        ):
+            with self.subTest(image_box=image_box):
+                text = render_plan.RenderItem("translated_text", ["text"], text_box,
+                                              text="示例文字", font_size=layout.BODY_FONT_SIZE, style_name="body")
+                image = render_plan.RenderItem("original_image_clip", ["image"], image_box,
+                                               fallback_reason="native_source_image")
+                plan = render_plan.PageRenderPlan(1, items=[image, text], page_size=(300, 300))
+                pdf.layout_page_plan(plan, plan.page_size, fitz=FakeFitz())
+                self.assertEqual(render_plan.validate_plan_layout(plan, plan.page_size), [])
+                self.assertEqual(layout.validate_plan_text_fit(plan, fitz=FakeFitz()), [])
+                self.assertEqual(text.text, "示例文字")
+                self.assertGreaterEqual(text.bbox[0], text_box[0])
+                self.assertLessEqual(text.bbox[2], text_box[2])
+
+    def test_avoiding_an_image_accounts_for_actual_drawn_line_width(self):
+        fitz = layout.load_fitz()
+        text = render_plan.RenderItem("translated_text", ["text"], (100, 100, 125, 128),
+                                      text="示例中文标签", font_size=layout.BODY_FONT_SIZE, style_name="body")
+        image = render_plan.RenderItem("original_image_clip", ["image"], (123, 100, 155, 132),
+                                       fallback_reason="native_source_image")
+        plan = render_plan.PageRenderPlan(1, items=[image, text], page_size=(300, 300))
+        pdf.layout_page_plan(plan, plan.page_size, fitz=fitz)
+        self.assertEqual(render_plan.validate_plan_layout(plan, plan.page_size), [])
+        lines, size, fit, _ = layout.fit_text_box(fitz, text.text, text.bbox[2] - text.bbox[0],
+                                                  text.bbox[3] - text.bbox[1], layout.text_style("body"), text.font_size)
+        self.assertIsNotNone(fit)
+        self.assertLessEqual(text.bbox[0] + max(sum(layout.pdf_token_width(fitz, run, size) for run in line) for line in lines), image.bbox[0])
+
+    def test_unresolvable_image_overlap_remains_a_validation_error(self):
+        text = render_plan.RenderItem("translated_text", ["text"], (50, 50, 150, 75),
+                                      text="完整保留的译文", font_size=layout.BODY_FONT_SIZE, style_name="body")
+        image = render_plan.RenderItem("original_image_clip", ["image"], (40, 40, 160, 85))
+        plan = render_plan.PageRenderPlan(1, items=[image, text], page_size=(200, 200))
+        pdf.layout_page_plan(plan, plan.page_size, fitz=FakeFitz())
+        self.assertEqual(text.text, "完整保留的译文")
+        self.assertTrue(render_plan.validate_plan_layout(plan, plan.page_size))
+
+    def test_derive_document_styles_aligns_to_source_and_enforces_hierarchy(self):
+        pages = [
+            [
+                {"id": "p001b0001", "page": 1, "xMin": 80, "yMin": 77, "xMax": 520, "yMax": 120,
+                 "text": "Dive into Claude Code: Agent Systems", "font_size": 18.0, "is_bold": True},
+                {"id": "p001b0002", "page": 1, "xMin": 70, "yMin": 493, "xMax": 200, "yMax": 510,
+                 "text": "1\nIntroduction", "font_size": 12.6, "is_bold": True},
+                {"id": "p001b0003", "page": 1, "xMin": 70, "yMin": 520, "xMax": 540, "yMax": 640,
+                 "text": "This is normal academic body prose explaining the architecture in detail. " * 6,
+                 "font_size": 10.0, "is_bold": False},
+                {"id": "p001b0004", "page": 1, "xMin": 80, "yMin": 713, "xMax": 300, "yMax": 723,
+                 "text": "1https://example.com/docs", "font_size": 8.0, "is_bold": False},
+            ],
+            [
+                {"id": "p002b0001", "page": 2, "xMin": 70, "yMin": 114, "xMax": 260, "yMax": 128,
+                 "text": "2.1\nFive Values and Philosophies", "font_size": 10.5, "is_bold": True},
+                {"id": "p002b0002", "page": 2, "xMin": 70, "yMin": 222, "xMax": 540, "yMax": 254,
+                 "text": "Figure 1 High-level system structure of the architecture.",
+                 "font_size": 9.0, "is_bold": False, "lead_bold": True},
+            ],
+            [
+                {"id": "p003b0001", "page": 3, "xMin": 70, "yMin": 100, "xMax": 180, "yMax": 116,
+                 "text": "References", "font_size": 12.6, "is_bold": True},
+                {"id": "p003b0002", "page": 3, "xMin": 70, "yMin": 126, "xMax": 540, "yMax": 150,
+                 "text": "Alice Smith. Agent systems. arXiv preprint arXiv:2501.00001, 2025.",
+                 "font_size": 9.0, "is_bold": False},
+            ],
+        ]
+        styles = layout.derive_document_styles(pages)
+        self.assertAlmostEqual(styles["title"].font_size, 18.0, places=1)
+        self.assertAlmostEqual(styles["heading"].font_size, 12.6, places=1)
+        self.assertAlmostEqual(styles["subheading"].font_size, 10.5, places=1)
+        self.assertAlmostEqual(styles["body"].font_size, 10.0, places=1)
+        self.assertAlmostEqual(styles["caption"].font_size, 9.0, places=1)
+        self.assertAlmostEqual(styles["reference"].font_size, 9.0, places=1)
+        self.assertAlmostEqual(styles["footnote"].font_size, 8.0, places=1)
+        self.assertTrue(styles["title"].bold and styles["heading"].bold and styles["subheading"].bold)
+        self.assertFalse(styles["body"].bold)
+        self.assertEqual(styles["body"].cjk_font, "china-ss")
+        self.assertEqual(styles["body"].latin_font, "tiro")
+        self.assertEqual(styles["heading"].latin_font, "hebo")
+
+    def test_latin1_accents_apostrophe_greek_and_kinsoku_wrapping(self):
+        fitz = layout.load_fitz()
+        body_style = layout.text_style("body")
+        self.assertEqual(layout.pdf_token_font_spec("Castañeda", style=body_style)[0], body_style.latin_font)
+        self.assertEqual(layout.pdf_token_font_spec("Kästner", style=body_style)[0], body_style.latin_font)
+        self.assertEqual(layout.pdf_token_font_spec("π")[0], layout.MATH_VECTOR_FONT if any(layout.Path(p).exists() for p in layout.MATH_VECTOR_FONT_PATHS) else "helv")
+        # Kinsoku: closing punctuation must never start a wrapped line.
+        text = "这是一个用于验证中文标点避头尾规则的段落内容，包含括号（测试）。"
+        lines = layout.wrap_mixed_pdf_text(fitz, text, max_width=105.0, font_size=10.0, style=body_style)
+        for ln in lines:
+            joined = "".join(ln).lstrip()
+            if joined:
+                self.assertNotIn(joined[0], "。，、；：！？）》】」』”’.,;:!?)]")
+
 
 if __name__ == "__main__":
     unittest.main()

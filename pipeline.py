@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -48,8 +49,46 @@ def set_work_dir(work_dir: Path) -> None:
     TMP_ROOT = work_dir
 
 
+_BOLD_FONT_RE = re.compile(r"(?i)(?:bold|bd\b|bx\b|semibold|demi|heavy|black|medium)")
+_ITALIC_FONT_RE = re.compile(r"(?i)(?:italic|oblique|ti\d|sl\d)")
+
+
+def _extract_page_graphics(page) -> tuple[list[dict], list[list[float]]]:
+    """Extract non-trivial vector drawings and preserved native image boxes from a PyMuPDF page."""
+    drawings = []
+    for dr in page.get_drawings():
+        r = dr.get("rect")
+        if not r or (r.width < 2.0 and r.height < 2.0):
+            continue
+        if r.height <= 2.5 and r.width >= 24.0:
+            kind = "hrule"
+        elif r.width <= 2.5 and r.height >= 16.0:
+            kind = "vrule"
+        elif r.width >= 4.0 and r.height >= 4.0:
+            kind = "shape"
+        else:
+            continue
+        fill = list(dr["fill"]) if dr.get("fill") else None
+        stroke = list(dr["color"]) if dr.get("color") else None
+        if fill is None and stroke is None:
+            continue
+        drawings.append({
+            "bbox": [round(float(v), 2) for v in (r.x0, r.y0, r.x1, r.y1)],
+            "kind": kind,
+            "fill": fill,
+            "stroke": stroke,
+            "width": round(float(dr.get("width") or 0.5), 2),
+        })
+    page_area = max(1.0, page.rect.get_area())
+    image_boxes = []
+    for info in page.get_image_info(xrefs=True):
+        if (bbox := regions.image_info_preserve_bbox(info, page_area)) is not None:
+            image_boxes.append([round(float(v), 2) for v in bbox])
+    return drawings, image_boxes
+
+
 def extract_pdf_source(pdf_path: Path) -> tuple[list[list[dict]], dict[int, list[dict]]]:
-    """Extract text blocks and line rows directly via PyMuPDF."""
+    """Extract text blocks (with typography metadata) and line rows directly via PyMuPDF."""
     pages, lines_by_page = [], {}
     with load_fitz().open(pdf_path) as doc:
         for pidx, page in enumerate(doc, 1):
@@ -57,15 +96,48 @@ def extract_pdf_source(pdf_path: Path) -> tuple[list[list[dict]], dict[int, list
             for bidx, block in enumerate(page.get_text("dict").get("blocks", []), 1):
                 if block.get("type") != 0:
                     continue
-                lines = []
+                lines, size_counts = [], Counter()
+                bold_chars = italic_chars = total_chars = rot_lines = total_lines = 0
+                lead_bold = seen_first_span = False
                 for line in block.get("lines", []):
-                    if text := classify.normalize_text("".join(str(s.get("text", "")) for s in line.get("spans", []))):
+                    spans = line.get("spans", [])
+                    if text := classify.normalize_text("".join(str(s.get("text", "")) for s in spans)):
                         lines.append(text)
                         plines.append({"page": pidx, "text": text, "bbox": tuple(float(v) for v in line["bbox"])})
+                        total_lines += 1
+                        ldir = line.get("dir", (1.0, 0.0))
+                        if ldir and abs(float(ldir[1])) > 0.5:
+                            rot_lines += 1
+                    for sp in spans:
+                        st = str(sp.get("text", "")).strip()
+                        if not st:
+                            continue
+                        n, sz, fn, fl = len(st), round(float(sp.get("size", 0.0)), 1), str(sp.get("font", "")), int(sp.get("flags", 0))
+                        sp_bold = bool((fl & 16) or _BOLD_FONT_RE.search(fn))
+                        sp_italic = bool((fl & 2) or _ITALIC_FONT_RE.search(fn))
+                        if not seen_first_span:
+                            lead_bold, seen_first_span = sp_bold, True
+                        if sz > 0:
+                            size_counts[sz] += n
+                        bold_chars += n if sp_bold else 0
+                        italic_chars += n if sp_italic else 0
+                        total_chars += n
                 if btext := classify.normalize_text("\n".join(lines)):
                     x0, y0, x1, y1 = (float(v) for v in block["bbox"])
-                    pblocks.append({"id": f"p{pidx:03d}b{bidx:04d}", "page": pidx, "block_index": bidx,
-                                    "xMin": x0, "yMin": y0, "xMax": x1, "yMax": y1, "text": btext})
+                    blk = {
+                        "id": f"p{pidx:03d}b{bidx:04d}", "page": pidx, "block_index": bidx,
+                        "xMin": x0, "yMin": y0, "xMax": x1, "yMax": y1, "text": btext,
+                    }
+                    if size_counts:
+                        blk["font_size"] = size_counts.most_common(1)[0][0]
+                    if total_chars > 0:
+                        blk["is_bold"] = bold_chars * 2 >= total_chars
+                        blk["is_italic"] = italic_chars * 2 >= total_chars
+                    if lead_bold:
+                        blk["lead_bold"] = True
+                    if total_lines > 0 and rot_lines * 2 > total_lines:
+                        blk["is_rotated"] = True
+                    pblocks.append(blk)
             pages.append(pblocks)
             if plines:
                 lines_by_page[pidx] = plines
@@ -75,7 +147,7 @@ def extract_pdf_source(pdf_path: Path) -> tuple[list[list[dict]], dict[int, list
 def source_cache_key(pdf_path: Path, page_start: int = 1, page_end: int = 0) -> str:
     with pdf_path.open("rb") as src:
         digest = hashlib.file_digest(src, "sha256")
-    digest.update(json.dumps({"version": 3, "page_start": page_start, "page_end": page_end}, sort_keys=True).encode("utf-8"))
+    digest.update(json.dumps({"version": 4, "page_start": page_start, "page_end": page_end}, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -93,6 +165,27 @@ def _load_document_source(pdf_path: Path, job_paths, page_start: int = 1, page_e
     return [b for _, b in classify.mark_running_headers(list(enumerate(pages, 1)), lines_map)], lines_map
 
 
+def _load_document_graphics(pdf_path: Path, job_paths, page_start: int = 1, page_end: int = 0) -> tuple[dict[int, list[dict]], dict[int, list[list[float]]]]:
+    sp_path = job_paths["source_pages_path"]
+    g_path = sp_path.with_name("source_graphics.json")
+    g_key_path, key = sp_path.with_name("source_graphics_key.txt"), source_cache_key(pdf_path, page_start, page_end)
+    if g_key_path.exists() and g_key_path.read_text(encoding="utf-8").strip() == key and g_path.exists():
+        loaded = json.loads(g_path.read_text(encoding="utf-8"))
+        return {int(k): v for k, v in loaded.get("drawings", {}).items()}, {int(k): v for k, v in loaded.get("images", {}).items()}
+    drawings_map, images_map = {}, {}
+    with load_fitz().open(pdf_path) as doc:
+        for pidx, page in enumerate(doc, 1):
+            drws, imgs = _extract_page_graphics(page)
+            if drws:
+                drawings_map[pidx] = drws
+            if imgs:
+                images_map[pidx] = imgs
+    g_path.parent.mkdir(parents=True, exist_ok=True)
+    g_path.write_text(json.dumps({"drawings": {str(k): v for k, v in drawings_map.items()}, "images": {str(k): v for k, v in images_map.items()}}, ensure_ascii=False), encoding="utf-8")
+    g_key_path.write_text(key + "\n", encoding="utf-8")
+    return drawings_map, images_map
+
+
 @dataclass(frozen=True)
 class PageSourceAnalysis:
     classes: dict[str, str]
@@ -101,6 +194,7 @@ class PageSourceAnalysis:
     heading_pairs: list[tuple[dict, dict, str]]
     translatable_ids: list[str]
     in_reference_section: bool
+    background_drawings: tuple[dict, ...] = ()
 
 
 def nested_duplicate_block_ids(blocks, classes: dict[str, str] | None = None) -> set[str]:
@@ -118,26 +212,45 @@ def nested_duplicate_block_ids(blocks, classes: dict[str, str] | None = None) ->
     return skipped
 
 
-def analyze_page_source(page_num: int, blocks, *, page_size=None, in_reference_section: bool = False) -> PageSourceAnalysis:
+def analyze_page_source(
+    page_num: int, blocks, *, page_size=None, in_reference_section: bool = False,
+    drawings=None, image_boxes=None, body_font_size: float | None = None,
+) -> PageSourceAnalysis:
     del page_num
-    raw_vregs = regions.build_visual_regions(blocks)
-    classes, next_in_ref, _ = classify.apply_reference_continuation(blocks, classify.classify_blocks(blocks, raw_vregs), in_reference_section)
+    bg_drawings, _, _ = regions.split_background_and_visual_drawings(blocks, drawings or [], image_boxes or [])
+    raw_vregs = regions.build_visual_regions(blocks, drawings=drawings, image_boxes=image_boxes)
+    classes, next_in_ref, _ = classify.apply_reference_continuation(
+        blocks, classify.classify_blocks(blocks, raw_vregs, body_font_size=body_font_size), in_reference_section,
+    )
     visual_regions = regions.finalize_visual_regions(blocks, classes, raw_vregs, page_size)
     visual_ids = {s for r in visual_regions for s in r["source_ids"]}
     heading_pairs = [p for p in classify.standalone_heading_number_pairs(blocks, classes) if p[0]["id"] not in visual_ids and p[1]["id"] not in visual_ids]
     for n, t, _ in heading_pairs:
         classes[n["id"]] = classes[t["id"]] = "heading"
     dup_ids = nested_duplicate_block_ids(blocks, classes)
-    skip_ids = dup_ids | visual_ids | {n["id"] for n, _, _ in heading_pairs} | {b["id"] for b in blocks if classify.should_preserve_as_image(b)}
+    skip_ids = (
+        dup_ids | visual_ids | {n["id"] for n, _, _ in heading_pairs}
+        | {b["id"] for b in blocks if classes.get(b["id"]) != "caption" and classify.should_preserve_as_image(b)}
+    )
     tids = [b["id"] for b in sorted(blocks, key=lambda it: (it["yMin"], it["xMin"]))
             if b["id"] not in skip_ids and classes.get(b["id"]) in classify.NORMAL_TRANSLATED_CLASSES and not classify.is_trivial_keep(b.get("text", ""))]
-    return PageSourceAnalysis(classes, visual_regions, dup_ids, heading_pairs, tids, next_in_ref)
+    return PageSourceAnalysis(classes, visual_regions, dup_ids, heading_pairs, tids, next_in_ref, tuple(bg_drawings))
 
 
-def analyze_selected_pages(selected_pages, page_size, page_sizes_by_page=None) -> dict[int, PageSourceAnalysis]:
+def analyze_selected_pages(
+    selected_pages, page_size, page_sizes_by_page=None, *,
+    drawings_by_page=None, image_boxes_by_page=None, document_styles=None,
+) -> dict[int, PageSourceAnalysis]:
     in_ref, out = False, {}
+    body_sz = document_styles["body"].font_size if document_styles else None
     for pnum, page in selected_pages:
-        out[pnum] = analyze_page_source(pnum, page, page_size=(page_sizes_by_page or {}).get(pnum, page_size), in_reference_section=in_ref)
+        out[pnum] = analyze_page_source(
+            pnum, page, page_size=(page_sizes_by_page or {}).get(pnum, page_size),
+            in_reference_section=in_ref,
+            drawings=(drawings_by_page or {}).get(pnum),
+            image_boxes=(image_boxes_by_page or {}).get(pnum),
+            body_font_size=body_sz,
+        )
         in_ref = out[pnum].in_reference_section
     return out
 
@@ -174,7 +287,11 @@ def reflow_translation_soft_breaks(text: str) -> str:
             cur = ""
         sep = " " if cur and re.search(r"[A-Za-z0-9)\]}）】》][\u4e00-\u9fffA-Za-z0-9(\[{（【《]|[\u4e00-\u9fff][A-Za-z0-9(\[{（【《]", cur[-1] + line[0]) else ""
         cur = f"{cur}{sep}{line}" if cur else line
-    return "\n".join(paras + ([cur] if cur else []))
+    joined = "\n".join(paras + ([cur] if cur else []))
+    # Clean stray spaces inside Chinese fullwidth punctuation while preserving text_content conservation.
+    joined = re.sub(r"([（【《「『“])\s+", r"\1", joined)
+    joined = re.sub(r"\s+([）】》」』”，。、；：！？])", r"\1", joined)
+    return joined
 
 
 def finalize_translations(selected_pages, translations: dict[str, str]) -> dict[str, str]:
@@ -221,20 +338,32 @@ def add_source_images_to_plan(plan: PageRenderPlan, source_images: list[RenderIt
     plan.items = plan.items[first:] + plan.items[:first]
 
 
-def layout_page_plan(plan: PageRenderPlan, page_size, fitz=None) -> None:
+def layout_page_plan(plan: PageRenderPlan, page_size, fitz=None, *, document_styles=None) -> None:
     """Adapt text box geometry and compact body font size without mutating text."""
-    layout.expand_text_boxes_to_fit(plan, page_size, fitz=fitz)
-    layout.rebalance_body_text_flows(plan, page_size, fitz=fitz)
-    layout.fit_compact_body_items(plan, fitz=fitz)
+    layout.expand_text_boxes_to_fit(plan, page_size, fitz=fitz, styles=document_styles)
+    layout.rebalance_body_text_flows(plan, page_size, fitz=fitz, styles=document_styles)
+    layout.fit_compact_body_items(plan, fitz=fitz, styles=document_styles)
+    layout.avoid_image_overlaps(plan, fitz=fitz, styles=document_styles)
+
+
+def _is_bottom_centered_page_number(block, text: str, page_size) -> bool:
+    if not re.fullmatch(r"\d{1,4}", text.strip()):
+        return False
+    cx = (block["xMin"] + block["xMax"]) / 2.0
+    return block["yMin"] >= page_size[1] - 90.0 and abs(cx - page_size[0] / 2.0) <= 50.0
 
 
 def build_page_render_plan(
     page_num: int, blocks, translations, page_size, bbox_lines=None, force_reference: bool = False,
-    source_analysis: PageSourceAnalysis | None = None, source_images: list[RenderItem] | None = None, fitz=None, src_page=None,
+    source_analysis: PageSourceAnalysis | None = None, source_images: list[RenderItem] | None = None,
+    fitz=None, src_page=None, *, document_styles=None,
 ) -> PageRenderPlan:
+    styles = document_styles or DOCUMENT_STYLES
+
     def adj_box(blk, cls):
         x0, y0, x1, y1 = block_bbox(blk)
-        return clamp_bbox((x0, y0, max(x1, x0 + 140.0) if cls == "heading" else x1, max(y1, y0 + (18.0 if cls == "heading" else 22.0 if cls == "title" else 0.0))), page_size)
+        min_h = 18.0 if cls == "heading" else 22.0 if cls == "title" else 0.0
+        return clamp_bbox((x0, y0, max(x1, x0 + 140.0) if cls == "heading" else x1, max(y1, y0 + min_h)), page_size)
 
     def fallback_reason(src_text: str, raw_tr: str | None, *, match_alpha: bool = False) -> str | None:
         if raw_tr is None:
@@ -251,7 +380,11 @@ def build_page_render_plan(
         if not (rect := fitz_mod.Rect(full_box)).is_empty and sum(b < 245 for b in src_page.get_pixmap(clip=rect, colorspace=fitz_mod.csGRAY, alpha=False).samples) >= IMAGE_ONLY_PAGE_MIN_DARK_PIXELS:
             plan.items.append(RenderItem("original_image_clip", [], full_box, fallback_reason="image_only_page"))
             return plan
-    analysis = source_analysis or analyze_page_source(page_num, blocks, page_size=page_size, in_reference_section=force_reference)
+    analysis = source_analysis or analyze_page_source(
+        page_num, blocks, page_size=page_size, in_reference_section=force_reference,
+        body_font_size=styles["body"].font_size if document_styles else None,
+    )
+    plan.background_drawings = list(analysis.background_drawings)
     classes, visual_ids, paired_ids = dict(analysis.classes), {s for r in analysis.visual_regions for s in r["source_ids"]}, set()
     for r in analysis.visual_regions:
         plan.items.append(RenderItem("original_image_clip", list(r["source_ids"]), tuple(r["bbox"]), fallback_reason="visual_region"))
@@ -259,7 +392,7 @@ def build_page_render_plan(
 
     for nblk, tblk, ntext in analysis.heading_pairs:
         sname = layout.style_name_for_heading_text(ntext)
-        style, raw_t = layout.text_style(sname), translations.get(tblk["id"])
+        style, raw_t = layout.text_style(sname, styles), translations.get(tblk["id"])
         fb = fallback_reason(tblk.get("text", ""), raw_t, match_alpha=True)
         if fb is not None:
             plan.items.extend(RenderItem("original_selectable_text", [blk["id"]], adj_box(blk, "heading"), text=txt, font_size=style.font_size, style_name=sname, fallback_reason=fb)
@@ -277,15 +410,28 @@ def build_page_render_plan(
         if not text or bid in visual_ids or bid in paired_ids:
             continue
         cls = classes.get(bid, "unknown")
-        if bid in analysis.duplicate_ids or cls in {"page_number", "header_footer"}:
+        if bid in analysis.duplicate_ids or cls == "header_footer":
             plan.coverage.append(CoverageSource(bid, "nested_duplicate" if bid in analysis.duplicate_ids else cls, skipped=True))
+            continue
+        if cls == "page_number":
+            if document_styles is not None and _is_bottom_centered_page_number(block, text, page_size):
+                pstyle = layout.text_style("page_number", styles)
+                bx0, by0, bx1, by1 = block_bbox(block)
+                pbox = clamp_bbox((bx0 - 6.0, by0, bx1 + 6.0, max(by1, by0 + pstyle.font_size * 1.3)), page_size)
+                plan.items.append(RenderItem("original_selectable_text", [bid], pbox, text=text, font_size=pstyle.font_size, style_name="page_number", fallback_reason="page_number_original"))
+                plan.coverage.append(CoverageSource(bid, cls))
+            else:
+                plan.coverage.append(CoverageSource(bid, cls, skipped=True))
             continue
         bbox = adj_box(block, cls)
         if cls == "reference":
-            plan.items.append(RenderItem("original_selectable_text", [bid], bbox, text=text, font_size=DOCUMENT_STYLES["reference"].font_size, style_name="reference", fallback_reason="reference_original"))
+            sname = layout.style_name_for_block(block, cls)
+            rstyle = layout.text_style(sname, styles)
+            rbox = adj_box(block, "heading") if sname == "heading" else bbox
+            plan.items.append(RenderItem("original_selectable_text", [bid], rbox, text=" ".join(text.split()), font_size=rstyle.font_size, style_name=sname, fallback_reason="reference_original"))
         elif cls in classify.NORMAL_TRANSLATED_CLASSES:
             sname, tr = layout.style_name_for_block(block, cls), translations.get(bid)
-            style, fb = layout.text_style(sname), fallback_reason(text, tr)
+            style, fb = layout.text_style(sname, styles), fallback_reason(text, tr)
             if fb is None:
                 plan.items.append(RenderItem("translated_text", [bid], bbox, text=tr, font_size=style.font_size, style_name=sname))
             elif tr is None and block.get("preserve_image"):
@@ -297,7 +443,7 @@ def build_page_render_plan(
         plan.coverage.append(CoverageSource(bid, cls))
 
     add_source_images_to_plan(plan, source_images or [])
-    layout_page_plan(plan, page_size, fitz=fitz)
+    layout_page_plan(plan, page_size, fitz=fitz, document_styles=styles)
     return plan
 
 
@@ -319,29 +465,56 @@ def validate_plan_text_content(page_num: int, blocks, translations, plan: PageRe
     return errors
 
 
-def validate_final_page_plan(plan: PageRenderPlan, blocks, fitz, translations=None, *, source_images=()) -> tuple[dict, list[str]]:
+def validate_final_page_plan(plan: PageRenderPlan, blocks, fitz, translations=None, *, source_images=(), document_styles=None) -> tuple[dict, list[str]]:
     if plan.page_size is None:
         raise ValueError(f"final plan for page {plan.page_num} has no page size")
     checks = {
         "coverage_errors": validate_plan_coverage(plan.page_num, blocks, plan, source_images),
         "text_content_errors": validate_plan_text_content(plan.page_num, blocks, translations, plan) if translations is not None else [],
         "layout_errors": render_plan.validate_plan_layout(plan, plan.page_size, blocks),
+        "drawn_geometry_errors": layout.validate_plan_drawn_geometry(plan, plan.page_size, fitz, styles=document_styles),
         "text_overlap_errors": render_plan.validate_plan_text_overlaps(plan),
-        "style_policy_errors": layout.validate_plan_style_policy(plan),
-        "text_fit_errors": validate_plan_text_fit(plan, fitz),
+        "style_policy_errors": layout.validate_plan_style_policy(plan, styles=document_styles),
+        "text_fit_errors": validate_plan_text_fit(plan, fitz, styles=document_styles),
     }
     return checks, [e for msgs in checks.values() for e in msgs]
 
 
+def validate_document_constraints(plans: list[PageRenderPlan], document_styles: dict | None = None, *, font_tolerance: float = 0.01) -> list[str]:
+    """Enforce document-wide typography hierarchy (C-TYPO-2) and cross-page uniformity (C-TYPO-3)."""
+    errors: list[str] = []
+    if document_styles:
+        t, h1, h2, bd = (document_styles[k].font_size for k in ("title", "heading", "subheading", "body"))
+        if not (t > h1 > h2 > bd):
+            errors.append(f"document style hierarchy violated: title={t}, heading={h1}, subheading={h2}, body={bd}")
+    seen_sizes: dict[str, set[float]] = {}
+    for plan in plans:
+        for item in plan.items:
+            if item.kind not in render_plan.TEXT_RENDER_KINDS or item.font_size is None:
+                continue
+            sname = item.style_name or "body"
+            if sname == "body" and item.fallback_reason == "body_flow_compact":
+                continue
+            seen_sizes.setdefault(sname, set()).add(round(float(item.font_size), 2))
+    for sname, sizes in sorted(seen_sizes.items()):
+        if len(sizes) > 1 and (max(sizes) - min(sizes)) > font_tolerance:
+            errors.append(f"document style {sname!r} has inconsistent font sizes across pages: {sorted(sizes)}")
+    return errors
+
+
 def build_final_page_plan(
     page_num, blocks, translations, page_size, *, bbox_lines=None, force_reference=False,
-    output_page_num=None, job_paths=None, fitz=None, source_analysis=None, source_images=None, src_page=None,
+    output_page_num=None, job_paths=None, fitz=None, source_analysis=None, source_images=None,
+    src_page=None, document_styles=None,
 ) -> PageRenderPlan:
     fitz = fitz or load_fitz()
-    plan = build_page_render_plan(page_num, blocks, translations, page_size, bbox_lines=bbox_lines, force_reference=force_reference,
-                                  source_analysis=source_analysis, source_images=source_images, fitz=fitz, src_page=src_page)
+    plan = build_page_render_plan(
+        page_num, blocks, translations, page_size, bbox_lines=bbox_lines, force_reference=force_reference,
+        source_analysis=source_analysis, source_images=source_images, fitz=fitz, src_page=src_page,
+        document_styles=document_styles,
+    )
     plan.page_size, plan.output_page_num = page_size, output_page_num
-    checks, errors = validate_final_page_plan(plan, blocks, fitz, translations, source_images=source_images or [])
+    checks, errors = validate_final_page_plan(plan, blocks, fitz, translations, source_images=source_images or [], document_styles=document_styles)
     if errors:
         write_render_plan_artifact(plan, checks, job_paths, ignore_errors=True)
         raise RuntimeError("\n".join(errors[:20]))
@@ -349,8 +522,12 @@ def build_final_page_plan(
     return plan
 
 
-def write_vector_pdf(pdf_path: Path, pdf_output: Path, selected_pages, translations, dpi: int, job_paths=None, source_analysis_by_page=None, lines_by_page=None) -> DocumentRenderResult:
+def write_vector_pdf(
+    pdf_path: Path, pdf_output: Path, selected_pages, translations, dpi: int,
+    job_paths=None, source_analysis_by_page=None, lines_by_page=None, *, document_styles=None,
+) -> DocumentRenderResult:
     fitz = load_fitz()
+    styles = document_styles or layout.derive_document_styles([p for _, p in selected_pages])
     with fitz.open(pdf_path) as src_doc, fitz.open() as out_doc:
         lines_map = lines_by_page or {}
         if source_analysis_by_page is None:
@@ -366,13 +543,17 @@ def write_vector_pdf(pdf_path: Path, pdf_output: Path, selected_pages, translati
                 force_reference=in_ref, output_page_num=out_idx, job_paths=job_paths, fitz=fitz,
                 source_analysis=None if source_analysis_by_page is None else source_analysis_by_page[page_num],
                 source_images=render_pdf.source_image_items(src_page, page_num), src_page=src_page,
+                document_styles=styles,
             )
             plans.append(plan)
             in_ref = any(e.classification == "reference" for e in plan.ledger)
             out_page = out_doc.new_page(width=rect.width, height=rect.height)
             out_page.draw_rect(rect, color=None, fill=(1, 1, 1))
+            render_pdf.render_background_drawings(out_page, plan.background_drawings, fitz)
             for item in plan.items:
-                render_plan_item(out_page, src_page, fitz, item, dpi)
+                render_plan_item(out_page, src_page, fitz, item, dpi, styles=styles)
+        if doc_errors := validate_document_constraints(plans, styles):
+            raise RuntimeError("\n".join(doc_errors[:20]))
         copy_outline(src_doc, out_doc, selected_pages, translations)
         pdf_output.parent.mkdir(parents=True, exist_ok=True)
         out_doc.save(pdf_output, garbage=4, deflate=True)
@@ -381,7 +562,7 @@ def write_vector_pdf(pdf_path: Path, pdf_output: Path, selected_pages, translati
 
 @dataclass(frozen=True)
 class DocumentOptions:
-    dpi: int = 200
+    dpi: int = 300
     page_start: int = 1
     page_end: int = 0
     refresh_source: bool = False
@@ -417,8 +598,17 @@ def translate_document(pdf_path: Path, output_path: Path, options: DocumentOptio
     selected = [(i, p) for i, p in enumerate(pages, 1) if options.page_start <= i <= (options.page_end or len(pages))]
     if not selected:
         raise RuntimeError(f"no pages selected for {pdf_path}")
-    analysis = analyze_selected_pages(selected, pdf_size, page_sizes_by_page={p: all_sizes.get(p, pdf_size) for p, _ in selected})
+    drawings_map, images_map = _load_document_graphics(pdf_path, job_paths, options.page_start, options.page_end)
+    doc_styles = layout.derive_document_styles(pages)
+    analysis = analyze_selected_pages(
+        selected, pdf_size, page_sizes_by_page={p: all_sizes.get(p, pdf_size) for p, _ in selected},
+        drawings_by_page=drawings_map, image_boxes_by_page=images_map, document_styles=doc_styles,
+    )
     translations, tblocks = translate_pages(selected, pdf_size, job_paths, options, analysis)
-    write_vector_pdf(pdf_path, output_path, selected, translations, options.dpi, job_paths=job_paths, source_analysis_by_page=analysis, lines_by_page=lines_map)
+    write_vector_pdf(
+        pdf_path, output_path, selected, translations, options.dpi,
+        job_paths=job_paths, source_analysis_by_page=analysis, lines_by_page=lines_map,
+        document_styles=doc_styles,
+    )
     return {"pdf": str(pdf_path), "output": str(output_path), "status": "translated", "job_slug": job_paths["job_slug"],
             "pages": len(selected), "source_blocks": sum(len(p) for _, p in selected), "translated_blocks": tblocks}
