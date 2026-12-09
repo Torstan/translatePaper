@@ -12,7 +12,7 @@ Translates English PDF papers to Chinese PDFs. It extracts text, uses Codex CLI,
 
 ## Requirements
 
-Python 3.12+ (with vendored `PyMuPDF` and `Pillow` on macOS via `PYTHONPATH=vendor`), Codex CLI, and Poppler. Vector rendering uses PyMuPDF's built-in `china-s` CJK font (and an optional system math font such as DejaVu Sans for mathematical symbols).
+Python 3.12+ (with vendored `PyMuPDF` on macOS via `PYTHONPATH=vendor`; `Pillow` is used only by tests), Codex CLI, and Poppler (`pdftotext`). Vector rendering uses PyMuPDF's built-in `china-s` CJK font (and an optional system math font such as STIX/Noto/LM Math for mathematical symbols).
 
 Vector PDF rendering uses PyMuPDF; XeLaTeX and `.tex` files are not used, and
 the former raster render mode has been retired (see `DECISIONS.md`).
@@ -39,52 +39,41 @@ Python consumers import the implementation from `pipeline`, not the CLI scripts.
 The existing command names and flags remain available.
 
 `translate_pages` owns grouping, cache recovery, response validation, boundary
-repairs and deterministic text cleanup, returning final translations and the
-requested source-block count. The response cache stays unmodified by repairs
+repairs and deterministic text normalization, returning final translations and
+the requested source-block count. The response cache stays unmodified by repairs
 and cleanup so resuming cannot strip a sentence prefix twice.
-`render_translated_pdf` consumes those final translations; it no longer accepts
-`model`, `reasoning_effort`, `retries`, or `page_size` (page dimensions come
-from the source PDF). Python callers that previously relied on
-rendering to repair raw translations must call `translate_pages` first, or use
-the complete `translate_document` workflow. Offline fixtures containing raw
-responses use `finalize_translations` before planning.
+`write_vector_pdf` consumes those final translations directly. Python callers
+should use the complete `translate_document` workflow; offline fixtures
+containing raw responses use `finalize_translations` before planning.
 
-`build_final_page_plan` combines planning, layout adaptation, mandatory validation
-and diagnostic saving. It returns the existing `PageRenderPlan` or raises;
-when `job_paths` requests artifacts, the failed plan is recorded as well.
-`write_vector_pdf` uses this entry before drawing;
-ordinary callers do not sequence layout repair functions or validation results.
-Draft builders and individual repairs remain implementation/testing helpers.
-`PageRenderPlan.coverage` records source obligations and explicit skips;
-`ledger` and `protected_boxes` are derived from the current render items and
-must not be updated separately. Layout resolves text-fragment relationships
-before moving boxes, so compaction cannot turn independent paragraphs into
-continuations.
-Layout planning and
-visual QA share the same protected-region overlap predicate (over 6pt vertically
-and over 5% of the smaller box's area) and text-overlap predicate. Shared source
-IDs do not exempt overlapping text; disjoint fragments remain valid. Complete
-body flows also check text against the ordered source IDs after merging/splitting.
-This is a local flow check, not proof of arbitrary document reading order.
-Flows sharing partial sources with other items retain aggregate per-source
-conservation checks; they cannot require a full translation in every fragment.
+`build_final_page_plan` combines planning, single-pass layout adaptation
+(`layout_page_plan`), mandatory pre-draw validation and diagnostic saving. It
+returns `PageRenderPlan` or raises; when `job_paths` requests artifacts, the
+failed plan is recorded as well. `PageRenderPlan.coverage` records source
+obligations and explicit skips; `ledger` and `protected_boxes` are derived from
+the current render items and must not be updated separately. Layout and
+validation share the protected-region overlap predicate (over 6pt vertically and
+over 5% of the smaller box's area) and text-overlap predicate (over 3pt
+vertically and over 12% of the smaller box's area). Shared source IDs do not
+exempt overlapping text; disjoint fragments remain valid. Connected source-ID
+groups are verified for exact-once translated content conservation, unchanged
+punctuation/case, and source order.
 
 Native source images are planned before text layout, using occurrence IDs such
 as `p001i0000` in render items and coverage entries. `source_image_xref` selects
-a native resource (positive) or PDF page crop (zero); absent means the existing
-visual-region crop behavior. Masks, grouped rows and overlapping images use
-page crops. Off-page images preserve their visible intersection using a crop.
-Existing visual clips share image coverage rather than drawing the
-same area twice. Final validation checks each original image obligation after
-layout; drawing no longer copies images outside the plan. The existing full-page
-background and small edge-icon filters remain unchanged.
+a native resource (positive) or PDF page crop (zero); absent means a visual
+region crop. Masks, grouped rows and overlapping images use page crops. Off-page
+images preserve their visible intersection using a crop. Existing visual clips
+share image coverage rather than drawing the same area twice. Selectable
+original text may overlay a native source image where its source block covers
+the intersection. Final validation checks each original image obligation after
+layout; drawing does not copy images outside the plan. Full-page background and
+small edge-icon filters remain unchanged.
 
-Rendering no longer completes sentences from hardcoded source phrases: complete
-translations remain intact, and incomplete translations must be checked through
-semantic QA rather than silently rewritten during drawing. Coverage validation
-uses the document classifier's trivial-content rule in every entry point.
-Vector drawing uses the planned font size and reports overflow; font-size
-adjustments belong to layout planning.
+Rendering uses fixed `DOCUMENT_STYLES` hierarchy (allowing overflowing body text
+to shrink down to 5.0pt) and reports overflow rather than silently falling back
+during drawing. Coverage validation uses the document classifier's
+trivial-content rule in every entry point.
 
 ## Usage
 
@@ -110,65 +99,38 @@ work/jobs/<pdf-stem>/plans/page-NNN.render-plan.json
 ```
 
 Each plan records its source `page_num`, one-based `output_page_num`, and actual
-`page_size` in PDF points. Ownership components use the single `components` field.
-During vector rendering, drawing and QA share the final in-memory plans; saved
-JSON plans remain available for offline visual QA and are structurally checked
-when loaded; missing `render_items` is an error, while an explicit empty list is
-valid. `load_render_plan_artifact` and `render_plan_from_json` convert artifacts
-to `PageRenderPlan`; QA detectors consume that type. Exported coverage and
-protected regions are report snapshots, recomputed from the loaded items and
-source obligations.
+`page_size` in PDF points, along with `render_items`, derived `coverage_ledger`,
+`protected_regions`, and `validation_results` as a diagnostic JSON snapshot.
 
 Vector rendering validates the final layout before drawing each page, including
-source ownership, coverage, protected geometry, text overlap, style and fit.
-Visual components require image clips even when their OCR text is trivial; a
-text item with the same source and component IDs does not fulfill that obligation.
-These checks run even with optional QA disabled. Ownership diagnostics are
-recomputed after layout; warnings retain their severity in both plans and QA.
-Translated items carry `text_spans`: source/component IDs and half-open character
-ranges in the final translation with whitespace removed. Layout preserves these
-ranges through merges and splits. Final validation checks exact-once coverage,
-unchanged punctuation and case, and source order within closed body flows.
-For mixed visual/body components, ranges cover the planned body fragment.
-These ranges do not establish alignment with the original language or global
-reading order across columns.
+coverage, source-image coverage, exact-once translated text conservation,
+bounds, protected geometry, layer exclusivity (no block rendered in both image
+and text layers; visual clips cannot overcapture translated source boxes), text
+overlap, style hierarchy, and text fit. Visual blocks require image clips even
+when their OCR text is trivial; a text item with the same source ID does not
+fulfill that obligation. These checks run even with optional QA disabled.
 Failed validation writes all check results, closes PDF resources, and leaves an
 existing output PDF unchanged. A report-write failure does not replace the
 validation error.
 
-When QA is enabled, deterministic quality reports are written to:
+When QA is enabled, unified deterministic quality checks (including blank-clip
+detection via PyMuPDF, output PDF page-count validation, and translation quality)
+are written to:
 
 ```text
 work/jobs/<pdf-stem>/deterministic_quality_report.json
 work/jobs/<pdf-stem>/deterministic_quality_report.md
 ```
 
-Visual QA validates the output PDF page count and writes reports to:
-
-```text
-work/jobs/<pdf-stem>/visual_qa/visual_qa_report.json
-work/jobs/<pdf-stem>/visual_qa/visual_qa_report.md
-```
-
-Visual QA and backtranslation run independently before strict QA applies its
-acceptance checks. `work/jobs/<pdf-stem>/qa_summary.json` records their completed,
-failed or not-run status; a backtranslation failure leaves the deterministic
-and visual reports available and still fails the job.
+Deterministic checks and backtranslation run independently before `--strict-qa`
+applies acceptance checks. `work/jobs/<pdf-stem>/qa_summary.json` records the
+deterministic summary and semantic `completed` / `failed` / `not_run` status; a
+backtranslation failure leaves the deterministic report available and still
+fails the job.
 
 Use non-strict QA while exploring defects. Use `--strict-qa` before accepting a
-batch to fail on additional deterministic content and visual QA errors. QA runs
-after PDF writing; rejection by optional QA does not yet remove or roll back
-that PDF.
-
-Drawing and offline visual QA enforce the same style roles and font bounds.
-Render items record `layout_role` (`normal`, `body_flow`, `mixed_visual_body`,
-or `journal_footer`) for flow/split relationships and `font_policy` (`document`,
-`source_adapted`, or `compact_body_flow`) for sizing. These fields
-control layout and validation; `fallback_reason` is diagnostic text.
-Role splits still check their permitted styles and font sizes. Source-adapted
-sizes have per-style limits; compact body text has the existing 5pt minimum.
-Older JSON plans without these fields receive ordinary document-style checks;
-regenerate historical special plans to record their explicit permissions.
+batch to fail on deterministic quality errors. QA runs after PDF writing;
+rejection by optional QA does not remove or roll back that PDF.
 
 Embedded running headers are removed only with source evidence: a repeated margin
 line across pages or separated rows in the extracted PDF geometry. Cleanup happens

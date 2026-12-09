@@ -1,3 +1,4 @@
+import math
 import re
 import sys
 from dataclasses import dataclass, replace
@@ -8,42 +9,25 @@ from geometry import (
     bbox_area, bbox_center, bbox_overlap_width, bbox_union, clamp_bbox,
     dedupe_boxes, expanded_bbox, subtract_bbox,
 )
+from regions import TEXT_PROTECTED_GAP_PT
 from render_plan import (
     PageRenderPlan, RenderItem, TEXT_RENDER_KINDS,
-    bbox_significantly_overlaps_protected, ledger_classifications, slice_text_spans, text_content,
+    bbox_significantly_overlaps_protected, ledger_classifications,
 )
-from regions import TEXT_PROTECTED_GAP_PT
 
-
-TOOL_ROOT = Path(__file__).resolve().parent
-VENDOR_ROOT = TOOL_ROOT / "vendor"
-SOURCE_FONT_SCALE = 0.94
-VECTOR_FONT = "china-s"
-MATH_VECTOR_FONT = "MathF"
+VENDOR_ROOT = Path(__file__).resolve().parent / "vendor"
+VECTOR_FONT, MATH_VECTOR_FONT = "china-s", "MathF"
 MATH_VECTOR_FONT_PATHS = (
     "/System/Library/Fonts/Supplemental/STIXTwoMath.otf",
     "/usr/share/fonts/opentype/stix-word/STIXMath-Regular.otf",
     "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
     "/usr/share/texmf/fonts/opentype/public/lm-math/latinmodern-math.otf",
 )
-BODY_TEXT_BOX_CUSHION_PT = 5.0
-BODY_FLOW_MIN_GAP_PT = 3.0
-BODY_FLOW_MAX_GAP_PT = 12.0
-BODY_FLOW_TOP_MAX_GAP_PT = 14.0
-BODY_FLOW_VISIBLE_GAP_WARN_PT = 32.0
-TEXT_FIT_EPSILON_PT = 0.01
-TEXT_VERTICAL_EXPANSION_GAP_PT = 2.0
-SHRINK_FIT_MIN_FONT_SIZE = 5.0
-EXPANDABLE_TEXT_STYLE_NAMES = {"body", "heading", "subheading", "title"}
-SOURCE_ADAPTED_FONT_MIN_DELTA_PT = 0.35
-SOURCE_ADAPTED_BODY_MIN_LINES = 3
-SOURCE_ADAPTED_HEADING_MIN_HEIGHT_FACTOR = 1.65
-SOURCE_ADAPTED_FONT_MAX_BY_STYLE = {"body": 11.2, "subheading": 12.4, "heading": 13.2, "title": 15.4}
+BODY_TEXT_BOX_CUSHION_PT, BODY_FLOW_MIN_GAP_PT, BODY_FLOW_MAX_GAP_PT, BODY_FLOW_TOP_MAX_GAP_PT = 5.0, 3.0, 12.0, 14.0
+TEXT_FIT_EPSILON_PT, TEXT_VERTICAL_EXPANSION_GAP_PT, SHRINK_FIT_MIN_FONT_SIZE = 0.01, 2.0, 5.0
+EXPANDABLE_TEXT_STYLE_NAMES = {"body", "heading", "subheading", "title", "reference"}
 _LATIN_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:/%#?=&~×,;()'\"-]*")
-_PDF_TOKEN_RE = re.compile(
-    r"\s+|[A-Za-z0-9][A-Za-z0-9._+:/%#?=&~×,;()'\"-]*|[!-/:-@\[-`{-~]+|[\u4e00-\u9fff]+|[^\sA-Za-z0-9\u4e00-\u9fff]",
-    flags=re.S,
-)
+_PDF_TOKEN_RE = re.compile(r"\s+|[A-Za-z0-9][A-Za-z0-9._+:/%#?=&~×,;()'\"-]*|[!-/:-@\[-`{-~]+|[\u4e00-\u9fff]+|[^\sA-Za-z0-9\u4e00-\u9fff]", flags=re.S)
 _MATH_FONT_PATH_CACHE: dict[tuple[str, ...], str | None] = {}
 _MATH_FITZ_FONT = None
 
@@ -84,21 +68,11 @@ DOCUMENT_STYLES = {
     "reference": TextStyle(5.9, 1.10, min_line_height_factor=1.0),
 }
 BODY_FONT_SIZE = DOCUMENT_STYLES["body"].font_size
-JOURNAL_FOOTER_FONT_SIZE = DOCUMENT_STYLES["footer"].font_size
 TEXT_FLOW_STYLE_NAMES = {"body", "heading", "subheading"}
 STYLE_POLICY_CLASSIFICATION_STYLES = {
     "title": {"title"}, "heading": {"heading", "subheading"}, "subheading": {"subheading"},
-    "body": {"body"}, "reference": {"reference"}, "footer": {"footer"},
-    "header_footer": {"footer"}, "journal_footer": {"footer"}, "page_number": {"footer"},
+    "body": {"body"}, "reference": {"reference"}, "footer": {"footer"}, "header_footer": {"footer"}, "page_number": {"footer"},
 }
-_VISUAL_OR_BODY = {"body", "figure_region", "table_region", "formula_region", "code_region", "unknown"}
-LAYOUT_ROLE_POLICY: dict[str, tuple[set[str], set[str] | None]] = {
-    "normal": (set(DOCUMENT_STYLES), None),
-    "body_flow": ({"body"}, _VISUAL_OR_BODY),
-    "mixed_visual_body": ({"body"}, _VISUAL_OR_BODY),
-    "journal_footer": ({"footer"}, None),
-}
-_STYLE_BY_CLASS = {"subheading": "subheading", "title": "title", "reference": "reference", "journal_footer": "footer"}
 
 
 def load_fitz():
@@ -107,9 +81,7 @@ def load_fitz():
     try:
         import fitz
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(
-            "PDF rendering requires PyMuPDF. Install it with: python3 -m pip install --target vendor pymupdf"
-        ) from exc
+        raise RuntimeError("PDF rendering requires PyMuPDF. Install it with: python3 -m pip install --target vendor pymupdf") from exc
     return fitz
 
 
@@ -121,20 +93,22 @@ def render_text_style_name(item: RenderItem) -> str:
     return item.style_name or "body"
 
 
+def style_name_for_heading_text(text: str) -> str:
+    return "subheading" if re.match(r"^\s*\d+\.\d+", normalize_text(text)) else "heading"
+
+
+def style_name_for_block(block, classification: str) -> str:
+    return style_name_for_heading_text(block.get("text", "")) if classification == "heading" else {"subheading": "subheading", "title": "title", "reference": "reference"}.get(classification, "body")
+
+
 def text_height_for_lines(lines, font_size: float, line_height_factor: float, paragraph_spacing: float = 0.0) -> float:
-    if not lines:
-        return 0.0
-    return len(lines) * font_size * line_height_factor + sum(1 for line in lines if line == []) * paragraph_spacing
+    return 0.0 if not lines else len(lines) * font_size * line_height_factor + sum(ln == [] for ln in lines) * paragraph_spacing
 
 
 def fitted_text_spacing(lines, font_size: float, rect_height: float, style: TextStyle) -> tuple[float, float] | None:
-    line_factors = [style.line_height_factor] + ([style.min_line_height] if style.min_line_height < style.line_height_factor else [])
-    para_spacings = [style.paragraph_spacing] + ([style.min_para_spacing] if style.min_para_spacing < style.paragraph_spacing else [])
-    for para_spacing in para_spacings:
-        for line_factor in line_factors:
-            if text_height_for_lines(lines, font_size, line_factor, para_spacing) <= rect_height + TEXT_FIT_EPSILON_PT:
-                return line_factor, para_spacing
-    return None
+    lfs = [style.line_height_factor] + ([style.min_line_height] if style.min_line_height < style.line_height_factor else [])
+    pss = [style.paragraph_spacing] + ([style.min_para_spacing] if style.min_para_spacing < style.paragraph_spacing else [])
+    return next(((lf, ps) for ps in pss for lf in lfs if text_height_for_lines(lines, font_size, lf, ps) <= rect_height + TEXT_FIT_EPSILON_PT), None)
 
 
 def text_box_fit_plan(fitz, text: str, width: float, height: float, style: TextStyle, *, font_size: float | None = None) -> TextBoxFitPlan | None:
@@ -144,26 +118,13 @@ def text_box_fit_plan(fitz, text: str, width: float, height: float, style: TextS
     return None if fit is None else TextBoxFitPlan(lines, size, fit[0], fit[1], height)
 
 
-def math_vector_font_path() -> str | None:
-    key = tuple(MATH_VECTOR_FONT_PATHS)
-    if key not in _MATH_FONT_PATH_CACHE:
-        _MATH_FONT_PATH_CACHE[key] = next((path for path in key if Path(path).exists()), None)
-    return _MATH_FONT_PATH_CACHE[key]
-
-
-def pdf_token_uses_math_font(token: str) -> bool:
-    return bool(token and not token.isspace() and cjk_char_count(token) == 0 and any(0x1D400 <= ord(ch) <= 0x1D7FF or ch in "∗†‡≤≥∑∏√∞≈≠⊕⊗∈∉∧∨∂∇" for ch in token))
-
-
 def pdf_token_font_spec(token: str) -> tuple[str, str | None]:
-    if pdf_token_uses_math_font(token):
-        path = math_vector_font_path()
-        return (MATH_VECTOR_FONT, path) if path is not None else ("helv", None)
+    if token and not token.isspace() and cjk_char_count(token) == 0 and any(0x1D400 <= ord(ch) <= 0x1D7FF or ch in "∗†‡≤≥∑∏√∞≈≠⊕⊗∈∉∧∨∂∇" for ch in token):
+        key = tuple(MATH_VECTOR_FONT_PATHS)
+        if key not in _MATH_FONT_PATH_CACHE:
+            _MATH_FONT_PATH_CACHE[key] = next((p for p in key if Path(p).exists()), None)
+        return (MATH_VECTOR_FONT, _MATH_FONT_PATH_CACHE[key]) if _MATH_FONT_PATH_CACHE[key] else ("helv", None)
     return ("helv" if re.fullmatch(r"[A-Za-z0-9._+:/%#?=&~×,;()[\]'\" -]+", token) else VECTOR_FONT), None
-
-
-def pdf_token_font(token: str) -> str:
-    return pdf_token_font_spec(token)[0]
 
 
 def pdf_token_width(fitz, token: str, font_size: float) -> float:
@@ -178,11 +139,11 @@ def pdf_token_width(fitz, token: str, font_size: float) -> float:
 
 def drawable_pdf_line_tokens(line: list[str]) -> list[str]:
     merged: list[str] = []
-    for token in line:
-        for part in (_PDF_TOKEN_RE.findall(token) if token else ()):
+    for tok in line:
+        for part in (_PDF_TOKEN_RE.findall(tok) if tok else ()):
             if not part or (part.isspace() and merged and merged[-1].isspace()):
                 continue
-            if merged and pdf_token_font(merged[-1]) == pdf_token_font(part):
+            if merged and pdf_token_font_spec(merged[-1])[0] == pdf_token_font_spec(part)[0]:
                 merged[-1] += part
             else:
                 merged.append(part)
@@ -190,470 +151,262 @@ def drawable_pdf_line_tokens(line: list[str]) -> list[str]:
 
 
 def wrap_mixed_pdf_text(fitz, text: str, max_width: float, font_size: float):
-    lines = []
-    paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
-    allowed_width = max_width + max(font_size * 1.1, max_width * 0.02)
-    for paragraph_idx, paragraph in enumerate(paragraphs):
+    lines, paragraphs = [], [p.strip() for p in text.split("\n") if p.strip()]
+    allowed = max_width + max(font_size * 1.1, max_width * 0.02)
+    for p_idx, paragraph in enumerate(paragraphs):
         split_cjk = bool(re.search(r"[\u4e00-\u9fff]", paragraph))
-        units: list[str] = []
-        for token in _PDF_TOKEN_RE.findall(paragraph):
-            if token.isspace():
-                units.append(" ")
-            elif split_cjk and not _LATIN_TOKEN_RE.fullmatch(token):
-                units.extend(token)
-            else:
-                units.append(token)
-        current: list[str] = []
-        runs: list[tuple[str, str, float]] = []
-        cur_width = 0.0
-        idx = 0
+        units = [u for t in _PDF_TOKEN_RE.findall(paragraph) for u in ([" "] if t.isspace() else list(t) if (split_cjk and not _LATIN_TOKEN_RE.fullmatch(t)) else [t])]
+        cur, runs, cur_w, idx = [], [], 0.0, 0
         while idx < len(units):
-            token = " " if units[idx].isspace() else units[idx]
-            if token == " " and not current:
+            tok = " " if units[idx].isspace() else units[idx]
+            if tok == " " and (not cur or cur[-1].isspace()):
+                if cur:
+                    cur.append(tok)
                 idx += 1
                 continue
-            if token == " " and current and current[-1].isspace():
-                current.append(token)
-                idx += 1
-                continue
-            tfont = pdf_token_font(token)
-            if runs and runs[-1][0] == tfont:
-                new_run = runs[-1][1] + token
-                new_run_w = pdf_token_width(fitz, new_run, font_size)
-                candidate_width = cur_width - runs[-1][2] + new_run_w
+            tf = pdf_token_font_spec(tok)[0]
+            if runs and runs[-1][0] == tf:
+                nr = runs[-1][1] + tok
+                nw = pdf_token_width(fitz, nr, font_size)
+                cw = cur_w - runs[-1][2] + nw
             else:
-                new_run, new_run_w = token, pdf_token_width(fitz, token, font_size)
-                candidate_width = cur_width + new_run_w
-            if current and candidate_width > allowed_width:
-                while current and current[-1].isspace():
-                    current.pop()
-                lines.append(current)
-                current, runs, cur_width = [], [], 0.0
-                if token == " ":
+                nr, nw = tok, pdf_token_width(fitz, tok, font_size)
+                cw = cur_w + nw
+            if cur and cw > allowed:
+                while cur and cur[-1].isspace():
+                    cur.pop()
+                lines.append(cur)
+                cur, runs, cur_w = [], [], 0.0
+                if tok == " ":
                     idx += 1
                 continue
-            current.append(token)
-            if runs and runs[-1][0] == tfont:
-                runs[-1] = (tfont, new_run, new_run_w)
+            cur.append(tok)
+            if runs and runs[-1][0] == tf:
+                runs[-1] = (tf, nr, nw)
             else:
-                runs.append((tfont, new_run, new_run_w))
-            cur_width = candidate_width
-            idx += 1
-        if current:
-            lines.append(current)
-        if paragraph_idx != len(paragraphs) - 1:
+                runs.append((tf, nr, nw))
+            cur_w, idx = cw, idx + 1
+        if cur:
+            lines.append(cur)
+        if p_idx != len(paragraphs) - 1:
             lines.append([])
     return lines
 
 
-def _wrapped_item_text(item: RenderItem, fitz):
-    style = text_style(render_text_style_name(item))
-    font_size = item.font_size or style.font_size
-    return wrap_mixed_pdf_text(fitz, item.text, max(1.0, item.bbox[2] - item.bbox[0]), font_size), font_size, style
-
-
 def text_item_fit_metrics(item: RenderItem, fitz) -> tuple[tuple[float, float] | None, float, float]:
-    lines, size, style = _wrapped_item_text(item, fitz)
-    available = item.bbox[3] - item.bbox[1]
-    min_h = text_height_for_lines(lines, size, style.min_line_height, style.min_para_spacing)
-    return fitted_text_spacing(lines, size, available, style), min_h, available
+    st = text_style(render_text_style_name(item))
+    size = item.font_size or st.font_size
+    lines = wrap_mixed_pdf_text(fitz, item.text, max(1.0, item.bbox[2] - item.bbox[0]), size)
+    avail = item.bbox[3] - item.bbox[1]
+    return fitted_text_spacing(lines, size, avail, st), text_height_for_lines(lines, size, st.min_line_height, st.min_para_spacing), avail
 
 
-def preferred_text_height_for_item(item: RenderItem, fitz) -> float:
-    lines, size, style = _wrapped_item_text(item, fitz)
-    return text_height_for_lines(lines, size, style.line_height_factor, style.paragraph_spacing)
+def _horizontal_conflict(a, b) -> bool:
+    ov = bbox_overlap_width(a, b)
+    return ov > 0 and (ov >= max(1.0, min(a[2] - a[0], b[2] - b[0])) * 0.15 or ov >= 12.0)
 
 
-def _item_is_expandable_text(item: RenderItem) -> bool:
-    return item.kind in TEXT_RENDER_KINDS and bool(item.text.strip()) and render_text_style_name(item) in EXPANDABLE_TEXT_STYLE_NAMES
-
-
-def layout_horizontal_conflict(a, b) -> bool:
-    overlap = bbox_overlap_width(a, b)
-    return overlap > 0 and (overlap >= max(1.0, min(a[2] - a[0], b[2] - b[0])) * 0.15 or overlap >= 12.0)
-
-
-def vertical_expansion_limits(item: RenderItem, items: list[RenderItem], page_size) -> tuple[float, float]:
-    top_limit, bottom_limit = 0.0, page_size[1]
-    item_cy = bbox_center(item.bbox)[1]
-    for other in items:
-        if other is item or not layout_horizontal_conflict(item.bbox, other.bbox):
-            continue
-        if other.bbox[3] <= item.bbox[1] or (other.bbox[1] < item.bbox[3] and bbox_center(other.bbox)[1] < item_cy):
-            top_limit = max(top_limit, other.bbox[3] + TEXT_VERTICAL_EXPANSION_GAP_PT)
-        else:
-            bottom_limit = min(bottom_limit, other.bbox[1] - TEXT_VERTICAL_EXPANSION_GAP_PT)
-    return top_limit, bottom_limit
-
-
-def release_visual_clip_overcapture_for_text_fit(plan: PageRenderPlan, page_size, fitz=None) -> bool:
-    """Trim padding blocking text fit and report whether a clip changed."""
-    source_by_comp = {c.component_id: c.source_bbox for c in plan.components if c.component_kind == "visual" and c.component_id}
-    visual_items = [item for item in plan.items if item.kind == "original_image_clip" and item.component_id in source_by_comp]
-    if not visual_items:
-        return False
-    fitz = fitz or load_fitz()
-    changed = False
-    for text_item in sorted(plan.items, key=lambda c: (c.bbox[1], c.bbox[0])):
-        if not _item_is_expandable_text(text_item):
-            continue
-        fit, required, _ = text_item_fit_metrics(text_item, fitz)
-        if fit is not None:
-            continue
-        desired_bottom = text_item.bbox[1] + required + TEXT_FIT_EPSILON_PT
-        desired_top = text_item.bbox[3] - required - TEXT_FIT_EPSILON_PT
-        for visual in visual_items:
-            if not layout_horizontal_conflict(text_item.bbox, visual.bbox):
-                continue
-            sbox = source_by_comp[visual.component_id]
-            x0, y0, x1, y1 = visual.bbox
-            ny0 = min(sbox[1], y1) if (text_item.bbox[3] - TEXT_FIT_EPSILON_PT <= y0 < desired_bottom + TEXT_VERTICAL_EXPANSION_GAP_PT and sbox[1] > y0 + TEXT_FIT_EPSILON_PT) else y0
-            ny1 = max(sbox[3], y0) if (desired_top - TEXT_VERTICAL_EXPANSION_GAP_PT < y1 <= text_item.bbox[1] + TEXT_FIT_EPSILON_PT and sbox[3] < y1 - TEXT_FIT_EPSILON_PT) else y1
-            if (ny0, ny1) != (y0, y1):
-                visual.bbox = clamp_bbox((x0, ny0, x1, ny1), page_size)
-                changed = True
-    return changed
+def boxes_share_column(left, right, *, overlap_ratio: float = 0.50) -> bool:
+    min_w = min(max(0.0, left[2] - left[0]), max(0.0, right[2] - right[0]))
+    return min_w > 0 and bbox_overlap_width(left, right) >= min_w * overlap_ratio
 
 
 def expand_text_boxes_to_fit(plan: PageRenderPlan, page_size, fitz=None) -> None:
     fitz = fitz or load_fitz()
     for item in sorted(plan.items, key=lambda c: (c.bbox[1], c.bbox[0])):
-        if not _item_is_expandable_text(item):
+        if item.kind not in TEXT_RENDER_KINDS or not item.text.strip() or render_text_style_name(item) not in EXPANDABLE_TEXT_STYLE_NAMES:
             continue
-        fit, required, available = text_item_fit_metrics(item, fitz)
-        needed = required + TEXT_FIT_EPSILON_PT - available
-        if fit is not None or needed <= 0:
+        fit, req, avail = text_item_fit_metrics(item, fitz)
+        if fit is not None or (needed := req + TEXT_FIT_EPSILON_PT - avail) <= 0:
             continue
-        top_limit, bottom_limit = vertical_expansion_limits(item, plan.items, page_size)
+        top, bot, cy = 0.0, page_size[1], bbox_center(item.bbox)[1]
+        for other in plan.items:
+            if other is item or not _horizontal_conflict(item.bbox, other.bbox):
+                continue
+            if other.bbox[3] <= item.bbox[1] or (other.bbox[1] < item.bbox[3] and bbox_center(other.bbox)[1] < cy):
+                top = max(top, other.bbox[3] + TEXT_VERTICAL_EXPANSION_GAP_PT)
+            else:
+                bot = min(bot, other.bbox[1] - TEXT_VERTICAL_EXPANSION_GAP_PT)
         x0, y0, x1, y1 = item.bbox
-        grow_down = min(max(0.0, bottom_limit - y1), needed)
-        grow_up = min(max(0.0, y0 - top_limit), needed - grow_down)
-        item.bbox = clamp_bbox((x0, y0 - grow_up, x1, y1 + grow_down), page_size)
-
-
-def item_is_body_layout_text(item: RenderItem) -> bool:
-    if not (item.kind in TEXT_RENDER_KINDS and item.text.strip() and render_text_style_name(item) in TEXT_FLOW_STYLE_NAMES):
-        return False
-    text = normalize_text(item.text)
-    return not (len(text) <= 80 and re.match(r"^(?:引理|定理|命题|推论)\s*\d+", text) and any(k in text for k in ("：", ":", "不变式", "断言")))
-
-
-def boxes_share_column(left_box, right_box, *, overlap_ratio: float = 0.50) -> bool:
-    min_width = min(max(0.0, left_box[2] - left_box[0]), max(0.0, right_box[2] - right_box[0]))
-    return min_width > 0 and bbox_overlap_width(left_box, right_box) >= min_width * overlap_ratio
-
-
-def cluster_vertical_lanes(entries, box_for, *, overlap_ratio: float = 0.50) -> list[list]:
-    lanes: list[list] = []
-    lane_boxes: list[tuple[float, float, float, float]] = []
-    for entry in sorted(entries, key=lambda v: (box_for(v)[0], box_for(v)[1])):
-        ebox = tuple(float(c) for c in box_for(entry))
-        target = next((i for i, lbox in enumerate(lane_boxes) if boxes_share_column(lbox, ebox, overlap_ratio=overlap_ratio)), None)
-        if target is None:
-            lanes.append([entry])
-            lane_boxes.append(ebox)
-        else:
-            lanes[target].append(entry)
-            lane_boxes[target] = bbox_union([lane_boxes[target], ebox])
-    return [sorted(lane, key=lambda v: box_for(v)[1]) for lane in lanes]
-
-
-def body_layout_lanes(plan: PageRenderPlan) -> list[list[int]]:
-    candidates = [idx for idx, item in enumerate(plan.items) if item_is_body_layout_text(item)]
-    return cluster_vertical_lanes(candidates, lambda idx: plan.items[idx].bbox, overlap_ratio=0.50)
-
-
-def split_body_layout_lane(plan: PageRenderPlan, lane: list[int]) -> list[list[int]]:
-    if not lane:
-        return []
-    lane_set = set(lane)
-    anchors = [item for idx, item in enumerate(plan.items) if idx not in lane_set and bbox_area(item.bbox) > 0]
-    groups, current = [], [lane[0]]
-    for idx in lane[1:]:
-        left, right = plan.items[current[-1]], plan.items[idx]
-        if right.bbox[1] < left.bbox[1]:
-            left, right = right, left
-        lane_box = bbox_union([left.bbox, right.bbox])
-        if any(left.bbox[3] < a.bbox[3] and a.bbox[1] < right.bbox[1] and layout_horizontal_conflict(lane_box, a.bbox) for a in anchors):
-            groups.append(current)
-            current = [idx]
-        else:
-            current.append(idx)
-    groups.append(current)
-    return groups
-
-
-def body_group_limits(plan: PageRenderPlan, group: list[int], page_size) -> tuple[float, float, bool, bool] | None:
-    group_set = set(group)
-    group_box = bbox_union([plan.items[idx].bbox for idx in group])
-    top_limit, bottom_limit, has_top, has_bottom = 0.0, page_size[1], False, False
-    for idx, other in enumerate(plan.items):
-        if idx in group_set or bbox_area(other.bbox) <= 0 or not layout_horizontal_conflict(group_box, other.bbox):
-            continue
-        ob = other.bbox
-        if ob[3] <= group_box[1] or (ob[3] <= group_box[3] and ob[1] <= group_box[1]):
-            top_limit, has_top = max(top_limit, ob[3] + TEXT_PROTECTED_GAP_PT), True
-        elif ob[1] >= group_box[3] or (ob[1] >= group_box[1] and ob[3] >= group_box[3]):
-            bottom_limit, has_bottom = min(bottom_limit, ob[1] - TEXT_PROTECTED_GAP_PT), True
-        else:
-            return None
-    return (top_limit, bottom_limit, has_top, has_bottom) if bottom_limit > top_limit else None
-
-
-def _body_group_heights_and_gap(preferred: list[float], minimum: list[float], max_gap: float, available_span: float) -> tuple[list[float], float]:
-    if len(minimum) <= 1:
-        if preferred[0] <= available_span:
-            return preferred, 0.0
-        return ([available_span] if minimum[0] <= available_span else minimum), 0.0
-    for heights in (preferred, minimum):
-        cap = (available_span - sum(heights)) / (len(minimum) - 1)
-        if cap >= BODY_FLOW_MIN_GAP_PT:
-            return heights, min(max_gap, cap)
-    return minimum, max(0.0, (available_span - sum(minimum)) / (len(minimum) - 1))
+        down = min(max(0.0, bot - y1), needed)
+        item.bbox = clamp_bbox((x0, y0 - min(max(0.0, y0 - top), needed - down), x1, y1 + down), page_size)
 
 
 def rebalance_body_text_flows(plan: PageRenderPlan, page_size, fitz=None) -> None:
     fitz = fitz or load_fitz()
-    for lane in body_layout_lanes(plan):
-        for group in split_body_layout_lane(plan, lane):
-            items = [plan.items[idx] for idx in group]
-            limits = body_group_limits(plan, group, page_size)
-            if limits is None:
+    cand = [i for i, it in enumerate(plan.items) if it.kind in TEXT_RENDER_KINDS and it.text.strip() and render_text_style_name(it) in TEXT_FLOW_STYLE_NAMES]
+    lanes, lane_boxes = [], []
+    for idx in sorted(cand, key=lambda i: (plan.items[i].bbox[0], plan.items[i].bbox[1])):
+        eb = plan.items[idx].bbox
+        if (t := next((j for j, lb in enumerate(lane_boxes) if boxes_share_column(lb, eb)), None)) is None:
+            lanes.append([idx])
+            lane_boxes.append(eb)
+        else:
+            lanes[t].append(idx)
+            lane_boxes[t] = bbox_union([lane_boxes[t], eb])
+    for lane in [sorted(ln, key=lambda i: plan.items[i].bbox[1]) for ln in lanes]:
+        anchors = [it for i, it in enumerate(plan.items) if i not in set(lane) and bbox_area(it.bbox) > 0]
+        groups, cur = [], [lane[0]]
+        for idx in lane[1:]:
+            left, right = plan.items[cur[-1]], plan.items[idx]
+            if right.bbox[1] < left.bbox[1]:
+                left, right = right, left
+            if any(left.bbox[3] < a.bbox[3] and a.bbox[1] < right.bbox[1] and _horizontal_conflict(bbox_union([left.bbox, right.bbox]), a.bbox) for a in anchors):
+                groups.append(cur)
+                cur = [idx]
+            else:
+                cur.append(idx)
+        for group in groups + [cur]:
+            items, gset = [plan.items[i] for i in group], set(group)
+            gbox = bbox_union([it.bbox for it in items])
+            top, bot, has_top, has_bot, blocked = 0.0, page_size[1], False, False, False
+            for i, o in enumerate(plan.items):
+                if i in gset or bbox_area(o.bbox) <= 0 or not _horizontal_conflict(gbox, o.bbox):
+                    continue
+                if o.bbox[3] <= gbox[1] or (o.bbox[3] <= gbox[3] and o.bbox[1] <= gbox[1]):
+                    top, has_top = max(top, o.bbox[3] + TEXT_PROTECTED_GAP_PT), True
+                elif o.bbox[1] >= gbox[3] or (o.bbox[1] >= gbox[1] and o.bbox[3] >= gbox[3]):
+                    bot, has_bot = min(bot, o.bbox[1] - TEXT_PROTECTED_GAP_PT), True
+                else:
+                    blocked = True
+                    break
+            if blocked or bot <= top:
                 continue
-            top_limit, bottom_limit, has_top, has_bottom = limits
-            original_start = min(item.bbox[1] for item in items)
-            start_y = max(top_limit, min(original_start, top_limit + BODY_FLOW_TOP_MAX_GAP_PT)) if has_top else original_start
-            preferred, minimum = [], []
-            for item in items:
-                lines, size, style = _wrapped_item_text(item, fitz)
-                preferred.append(text_height_for_lines(lines, size, style.line_height_factor, style.paragraph_spacing) + BODY_TEXT_BOX_CUSHION_PT)
-                minimum.append(text_height_for_lines(lines, size, style.min_line_height, style.min_para_spacing))
-            max_gap = BODY_FLOW_MAX_GAP_PT
+            orig_y = min(it.bbox[1] for it in items)
+            start_y = max(top, min(orig_y, top + BODY_FLOW_TOP_MAX_GAP_PT)) if has_top else orig_y
+            pref, mins = [], []
+            for it in items:
+                st = text_style(render_text_style_name(it))
+                size = it.font_size or st.font_size
+                lines = wrap_mixed_pdf_text(fitz, it.text, max(1.0, it.bbox[2] - it.bbox[0]), size)
+                pref.append(text_height_for_lines(lines, size, st.line_height_factor, st.paragraph_spacing) + BODY_TEXT_BOX_CUSHION_PT)
+                mins.append(text_height_for_lines(lines, size, st.min_line_height, st.min_para_spacing))
             gaps = max(0, len(items) - 1)
-            available_span = bottom_limit - start_y
-            heights, gap = _body_group_heights_and_gap(preferred, minimum, max_gap, available_span)
-            if sum(heights) + gap * gaps > available_span and has_top:
-                start_y, available_span = top_limit, bottom_limit - top_limit
-                heights, gap = _body_group_heights_and_gap(preferred, minimum, max_gap, available_span)
-            if sum(heights) + gap * gaps > available_span + TEXT_FIT_EPSILON_PT and not has_top and has_bottom:
-                full_span, req_min = bottom_limit - top_limit, sum(minimum)
-                if req_min <= full_span + TEXT_FIT_EPSILON_PT:
-                    back_gap = min(BODY_FLOW_MIN_GAP_PT, max(0.0, (full_span - req_min) / gaps)) if gaps else 0.0
-                    req_span = req_min + back_gap * gaps
-                    if req_span <= full_span + TEXT_FIT_EPSILON_PT:
-                        start_y = max(top_limit, min(original_start, bottom_limit - req_span))
-                        available_span, heights, gap = bottom_limit - start_y, minimum, back_gap
-            if sum(heights) + gap * gaps > available_span + TEXT_FIT_EPSILON_PT:
-                continue
-            y = start_y
-            for item, height in zip(items, heights):
-                item.bbox = clamp_bbox((item.bbox[0], y, item.bbox[2], y + height), page_size)
-                y += height + gap
 
+            def fit_span(span):
+                if not gaps:
+                    return (pref if pref[0] <= span else ([span] if mins[0] <= span else mins)), 0.0
+                for hs in (pref, mins):
+                    if (cap := (span - sum(hs)) / gaps) >= BODY_FLOW_MIN_GAP_PT:
+                        return hs, min(BODY_FLOW_MAX_GAP_PT, cap)
+                return mins, max(0.0, (span - sum(mins)) / gaps)
 
-def style_name_for_heading_text(text: str) -> str:
-    return "subheading" if re.match(r"^\s*\d+\.\d+", normalize_text(text)) else "heading"
-
-
-def style_name_for_block(block, classification: str) -> str:
-    if classification == "heading":
-        return style_name_for_heading_text(block.get("text", ""))
-    return _STYLE_BY_CLASS.get(classification, "body")
-
-
-def render_font_size_for_style(block, style_name: str) -> float:
-    style = text_style(style_name)
-    max_size = SOURCE_ADAPTED_FONT_MAX_BY_STYLE.get(style_name)
-    if max_size is None:
-        return style.font_size
-    height = block["yMax"] - block["yMin"]
-    line_count = max(1, normalize_text(block.get("text", "")).count("\n") + 1)
-    allowed = (line_count >= SOURCE_ADAPTED_BODY_MIN_LINES and height >= BODY_FONT_SIZE * SOURCE_ADAPTED_BODY_MIN_LINES) if style_name == "body" else (height >= style.font_size * SOURCE_ADAPTED_HEADING_MIN_HEIGHT_FACTOR)
-    if not allowed:
-        return style.font_size
-    target = max(6.0, min(max_size, (max(1.0, height) / line_count) / 1.25 * SOURCE_FONT_SCALE))
-    return style.font_size if target < style.font_size + SOURCE_ADAPTED_FONT_MIN_DELTA_PT else round(max(style.font_size, target), 1)
-
-
-def _overlaps_any(box, items) -> bool:
-    return any(bbox_significantly_overlaps_protected(box, item.bbox) for item in items)
-
-
-def shifted_boxes_around_protected(box, protected_boxes, page_size) -> list[tuple[float, float, float, float]]:
-    w, h = box[2] - box[0], box[3] - box[1]
-    pw, ph = page_size
-    if w <= 0.0 or h <= 0.0 or w > pw or h > ph:
-        return []
-    candidates = []
-    for protected in protected_boxes:
-        if not bbox_significantly_overlaps_protected(box, protected.bbox):
-            continue
-        px0, py0, px1, py1 = protected.bbox
-        for cx0, cy0 in ((px0 - TEXT_PROTECTED_GAP_PT - w, box[1]), (px1 + TEXT_PROTECTED_GAP_PT, box[1]),
-                         (box[0], py0 - TEXT_PROTECTED_GAP_PT - h), (box[0], py1 + TEXT_PROTECTED_GAP_PT)):
-            x0, y0 = min(max(0.0, cx0), pw - w), min(max(0.0, cy0), ph - h)
-            cand = (x0, y0, x0 + w, y0 + h)
-            if not _overlaps_any(cand, protected_boxes):
-                candidates.append(cand)
-    return sorted(dedupe_boxes(candidates), key=lambda c: (abs(c[0] - box[0]) + abs(c[1] - box[1]), -bbox_area(c)))
-
-
-def text_segments_around_protected(box, protected_boxes) -> list[tuple[float, float, float, float]]:
-    segments = [box]
-    for protected in sorted(protected_boxes, key=lambda item: item.bbox[1]):
-        excl = expanded_bbox(protected.bbox, TEXT_PROTECTED_GAP_PT, TEXT_PROTECTED_GAP_PT)
-        segments = [
-            seg for s in segments
-            for seg in (subtract_bbox(s, excl) if bbox_significantly_overlaps_protected(s, protected.bbox) else [s])
-            if seg[2] - seg[0] >= 80.0 and seg[3] - seg[1] >= BODY_FONT_SIZE * 1.8
-        ]
-        if not segments:
-            return [box]
-    return sorted(dedupe_boxes(segments), key=lambda item: (item[1], item[0]))
-
-
-def distribute_text_across_segments(text: str, segments, style: TextStyle, fitz) -> list[str]:
-    paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
-    units = ([piece.strip() for piece in re.split(r"(?<=[。！？；;])\s*", paragraphs[0]) if piece.strip()] or paragraphs) if len(paragraphs) == 1 else paragraphs
-    if len(segments) <= 1 or len(units) <= 1:
-        return [text]
-    fitz = fitz or load_fitz()
-    result, start = [], 0
-    for idx, seg in enumerate(segments):
-        if idx == len(segments) - 1:
-            result.append("\n".join(units[start:]))
-            break
-        best_end = start
-        for end in range(start + 1, len(units) + 1):
-            if text_box_fit_plan(fitz, "\n".join(units[start:end]), max(1.0, seg[2] - seg[0]), seg[3] - seg[1], style) is None:
-                break
-            best_end = end
-        result.append("\n".join(units[start:best_end]))
-        start = best_end
-    return result + [""] * (len(segments) - len(result))
+            span = bot - start_y
+            heights, gap = fit_span(span)
+            if sum(heights) + gap * gaps > span and has_top:
+                start_y, span = top, bot - top
+                heights, gap = fit_span(span)
+            if sum(heights) + gap * gaps > span + TEXT_FIT_EPSILON_PT and not has_top and has_bot and sum(mins) <= bot - top + TEXT_FIT_EPSILON_PT:
+                bg = min(BODY_FLOW_MIN_GAP_PT, max(0.0, (bot - top - sum(mins)) / gaps)) if gaps else 0.0
+                if sum(mins) + bg * gaps <= bot - top + TEXT_FIT_EPSILON_PT:
+                    start_y = max(top, min(orig_y, bot - (sum(mins) + bg * gaps)))
+                    span, heights, gap = bot - start_y, mins, bg
+            if sum(heights) + gap * gaps <= span + TEXT_FIT_EPSILON_PT:
+                y = start_y
+                for it, h in zip(items, heights):
+                    it.bbox = clamp_bbox((it.bbox[0], y, it.bbox[2], y + h), page_size)
+                    y += h + gap
 
 
 def split_translated_text_around_protected(plan: PageRenderPlan, page_size=None, fitz=None) -> None:
-    protected = [item for item in plan.items if item.kind == "original_image_clip"]
+    protected = [it for it in plan.items if it.kind == "original_image_clip"]
     if not protected:
         return
+    overlaps = lambda box, items: any(bbox_significantly_overlaps_protected(box, it.bbox) for it in items)
     new_items = []
     for item in plan.items:
-        if item.kind != "translated_text" or not _overlaps_any(item.bbox, protected):
+        if item.kind != "translated_text" or not overlaps(item.bbox, protected):
             new_items.append(item)
             continue
-        segments = []
-        if page_size is not None:
-            segments = shifted_boxes_around_protected(item.bbox, protected, page_size)
-            if segments:
-                anchors = [o for o in plan.items if o is not item and o.kind in TEXT_RENDER_KINDS and render_text_style_name(o) in {"footer", "reference", "heading", "subheading", "title"}]
-                segments = [seg for seg in segments if not _overlaps_any(seg, anchors)]
-        segments = segments or text_segments_around_protected(item.bbox, protected)
-        if len(segments) == 1 and segments[0] == item.bbox:
+        segs = []
+        if page_size is not None and 0 < (w := item.bbox[2] - item.bbox[0]) <= page_size[0] and 0 < (h := item.bbox[3] - item.bbox[1]) <= page_size[1]:
+            cands = []
+            for p in protected:
+                if bbox_significantly_overlaps_protected(item.bbox, p.bbox):
+                    px0, py0, px1, py1 = p.bbox
+                    for cx0, cy0 in ((px0 - TEXT_PROTECTED_GAP_PT - w, item.bbox[1]), (px1 + TEXT_PROTECTED_GAP_PT, item.bbox[1]),
+                                     (item.bbox[0], py0 - TEXT_PROTECTED_GAP_PT - h), (item.bbox[0], py1 + TEXT_PROTECTED_GAP_PT)):
+                        x0, y0 = min(max(0.0, cx0), page_size[0] - w), min(max(0.0, cy0), page_size[1] - h)
+                        if not overlaps((x0, y0, x0 + w, y0 + h), protected):
+                            cands.append((x0, y0, x0 + w, y0 + h))
+            anchors = [o for o in plan.items if o is not item and o.kind in TEXT_RENDER_KINDS and render_text_style_name(o) in {"footer", "reference", "heading", "subheading", "title"}]
+            segs = sorted([c for c in dedupe_boxes(cands) if not overlaps(c, anchors)], key=lambda c: (abs(c[0] - item.bbox[0]) + abs(c[1] - item.bbox[1]), -bbox_area(c)))
+        if not segs:
+            segs = [item.bbox]
+            for p in sorted(protected, key=lambda it: it.bbox[1]):
+                excl = expanded_bbox(p.bbox, TEXT_PROTECTED_GAP_PT, TEXT_PROTECTED_GAP_PT)
+                next_segs = [s for b in segs for s in (subtract_bbox(b, excl) if bbox_significantly_overlaps_protected(b, p.bbox) else [b]) if s[2] - s[0] >= 80.0 and s[3] - s[1] >= BODY_FONT_SIZE * 1.8]
+                if not next_segs:
+                    segs = [item.bbox]
+                    break
+                segs = next_segs
+            segs = sorted(dedupe_boxes(segs), key=lambda b: (b[1], b[0]))
+        if segs == [item.bbox]:
             new_items.append(item)
             continue
-        texts = distribute_text_across_segments(item.text, segments, text_style(render_text_style_name(item)), fitz)
-        replacements, offset = [], 0
-        for seg, chunk in zip(segments, texts):
-            if not chunk.strip():
-                continue
-            chunk_len = len(text_content(chunk))
-            replacements.append(replace(
-                item, source_ids=list(item.source_ids), bbox=seg, text=chunk,
-                text_spans=slice_text_spans(item.text_spans, offset, offset + chunk_len),
-                fallback_reason=item.fallback_reason or "split_around_visual",
-            ))
-            offset += chunk_len
-        new_items.extend(replacements or [item])
+        paras = [p.strip() for p in item.text.split("\n") if p.strip()]
+        units = ([s.strip() for s in re.split(r"(?<=[。！？；;])\s*", paras[0]) if s.strip()] or paras) if len(paras) == 1 else paras
+        if len(segs) <= 1 or len(units) <= 1:
+            chunks = [item.text]
+        else:
+            fitz_mod, st, chunks, start = fitz or load_fitz(), text_style(render_text_style_name(item)), [], 0
+            for idx, seg in enumerate(segs):
+                if idx == len(segs) - 1:
+                    chunks.append("\n".join(units[start:]))
+                    break
+                best = start
+                for end in range(start + 1, len(units) + 1):
+                    if text_box_fit_plan(fitz_mod, "\n".join(units[start:end]), max(1.0, seg[2] - seg[0]), seg[3] - seg[1], st) is None:
+                        break
+                    best = end
+                chunks.append("\n".join(units[start:best]))
+                start = best
+        new_items.extend([replace(item, source_ids=list(item.source_ids), bbox=seg, text=ch, fallback_reason=item.fallback_reason or "split_around_visual")
+                          for seg, ch in zip(segs, chunks) if ch.strip()] or [item])
     plan.items = new_items
 
 
-def fit_compact_body_flow_items(plan: PageRenderPlan, fitz=None) -> None:
-    """Binary-search a compact font size in [5.0, body] for overflowing body_flow items."""
-    fitz = fitz or load_fitz()
-    style = text_style("body")
+def fit_compact_body_items(plan: PageRenderPlan, fitz=None) -> None:
+    """Binary-search a compact font size in [5.0, body] for overflowing body items."""
+    fitz, style = fitz or load_fitz(), text_style("body")
     for item in plan.items:
-        if item.kind != "translated_text" or not item.text.strip() or render_text_style_name(item) != "body" or item.layout_role != "body_flow":
+        if item.kind != "translated_text" or not item.text.strip() or render_text_style_name(item) != "body" or text_item_fit_metrics(item, fitz)[0] is not None:
             continue
-        if text_item_fit_metrics(item, fitz)[0] is not None:
-            continue
-        width, height = max(1.0, item.bbox[2] - item.bbox[0]), item.bbox[3] - item.bbox[1]
-        lo, hi = int(round(SHRINK_FIT_MIN_FONT_SIZE * 10)), int(round((item.font_size or BODY_FONT_SIZE) * 10)) - 1
-        best: int | None = None
+        w, h = max(1.0, item.bbox[2] - item.bbox[0]), item.bbox[3] - item.bbox[1]
+        lo, hi, best = int(round(SHRINK_FIT_MIN_FONT_SIZE * 10)), int(round((item.font_size or BODY_FONT_SIZE) * 10)) - 1, None
         while lo <= hi:
             mid = (lo + hi) // 2
-            if text_box_fit_plan(fitz, item.text, width, height, style, font_size=mid / 10.0) is not None:
+            if text_box_fit_plan(fitz, item.text, w, h, style, font_size=mid / 10.0) is not None:
                 best, lo = mid, mid + 1
             else:
                 hi = mid - 1
         if best is not None:
-            item.font_size = round(best / 10.0, 1)
-            item.font_policy = "compact_body_flow"
-            item.fallback_reason = "body_flow_compact"
-
-
-def text_item_font_size_bounds(item: RenderItem, style_name: str, classifications: set[str]) -> tuple[float, float] | None:
-    del classifications
-    default = text_style(style_name).font_size
-    if item.font_policy == "document":
-        return default, default
-    if item.kind != "translated_text":
-        return None
-    if item.font_policy == "source_adapted" and style_name in SOURCE_ADAPTED_FONT_MAX_BY_STYLE:
-        return round(default + SOURCE_ADAPTED_FONT_MIN_DELTA_PT, 1), SOURCE_ADAPTED_FONT_MAX_BY_STYLE[style_name]
-    if style_name == "body" and item.font_policy == "compact_body_flow" and item.layout_role == "body_flow":
-        return SHRINK_FIT_MIN_FONT_SIZE, BODY_FONT_SIZE
-    return None
+            item.font_size, item.fallback_reason = round(best / 10.0, 1), "body_flow_compact"
 
 
 def text_item_style_issues(item: RenderItem, classifications: set[str], *, font_tolerance: float = 0.01) -> list[tuple[str, str]]:
     if item.kind not in TEXT_RENDER_KINDS:
         return []
-    allowed_styles = set().union(*(STYLE_POLICY_CLASSIFICATION_STYLES[c] for c in classifications if c in STYLE_POLICY_CLASSIFICATION_STYLES))
-    actual_name = render_text_style_name(item)
-    issues = []
-    policy = LAYOUT_ROLE_POLICY.get(item.layout_role)
-    if policy is None:
-        issues.append(("style_hierarchy", f"has invalid layout role {item.layout_role}"))
-    else:
-        role_styles, split_classes = policy
-        if actual_name not in role_styles:
-            issues.append(("style_hierarchy", f"has style {actual_name} outside layout role {item.layout_role}"))
-        if split_classes is not None:
-            if classifications and classifications <= split_classes:
-                allowed_styles = role_styles
-            else:
-                issues.append(("style_hierarchy", f"has layout role {item.layout_role} incompatible with source roles {sorted(classifications)}"))
-    if allowed_styles and actual_name not in allowed_styles:
-        issues.append(("style_hierarchy", f"has style {actual_name}, expected {'/'.join(sorted(allowed_styles))}"))
-    category = "body_font_consistency" if actual_name == "body" else "style_hierarchy"
-    bounds = text_item_font_size_bounds(item, actual_name, classifications)
-    if bounds is None:
-        issues.append((category, f"has invalid font policy {item.font_policy} for {item.layout_role}/{actual_name}"))
-    elif item.font_size is None or not bounds[0] - font_tolerance <= item.font_size <= bounds[1] + font_tolerance:
-        expected = str(bounds[0]) if bounds[0] == bounds[1] else f"{bounds[0]}..{bounds[1]} for {item.font_policy}"
-        issues.append((category, f"has font size {None if item.font_size is None else float(item.font_size)}, expected {expected}"))
+    allowed = set().union(*(STYLE_POLICY_CLASSIFICATION_STYLES[c] for c in classifications if c in STYLE_POLICY_CLASSIFICATION_STYLES))
+    sname, issues = render_text_style_name(item), []
+    if allowed and sname not in allowed:
+        issues.append(("style_hierarchy", f"has style {sname}, expected {'/'.join(sorted(allowed))}"))
+    default = text_style(sname).font_size
+    lo, hi = (SHRINK_FIT_MIN_FONT_SIZE, BODY_FONT_SIZE) if (item.kind == "translated_text" and sname == "body") else (default, default)
+    if item.font_size is None or not math.isfinite(item.font_size) or not lo - font_tolerance <= item.font_size <= hi + font_tolerance:
+        issues.append(("body_font_consistency" if sname == "body" else "style_hierarchy",
+                       f"has font size {None if item.font_size is None else float(item.font_size)}, expected {lo if lo == hi else f'{lo}..{hi}'}"))
     return issues
 
 
 def validate_plan_style_policy(plan: PageRenderPlan) -> list[str]:
     classes = ledger_classifications(plan)
-    return [
-        f"page {plan.page_num} item {item.source_ids} {msg}"
-        for item in plan.items
-        for _, msg in text_item_style_issues(item, {classes[sid] for sid in item.source_ids if sid in classes})
-    ]
+    return [f"page {plan.page_num} item {it.source_ids} {msg}" for it in plan.items
+            for _, msg in text_item_style_issues(it, {classes[s] for s in it.source_ids if s in classes})]
 
 
 def validate_plan_text_fit(plan: PageRenderPlan, fitz=None) -> list[str]:
     fitz = fitz or load_fitz()
-    errors = []
-    for item in plan.items:
-        if item.kind in TEXT_RENDER_KINDS and item.text.strip():
-            fit, required, available = text_item_fit_metrics(item, fitz)
-            if fit is None:
-                errors.append(
-                    f"page {plan.page_num} text {item.source_ids or item.fallback_reason}"
-                    f" needs {required:.1f}pt height but has {available:.1f}pt for style {render_text_style_name(item)}"
-                )
-    return errors
+    return [f"page {plan.page_num} text {it.source_ids or it.fallback_reason} needs {req:.1f}pt height but has {avail:.1f}pt for style {render_text_style_name(it)}"
+            for it in plan.items if it.kind in TEXT_RENDER_KINDS and it.text.strip()
+            for fit, req, avail in (text_item_fit_metrics(it, fitz),) if fit is None]

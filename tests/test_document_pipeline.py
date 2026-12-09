@@ -128,13 +128,13 @@ class DocumentExecutionTests(unittest.TestCase):
                 patch.object(pipeline, "ensure_assets") as assets,
                 patch.object(pipeline, "parse_bbox", return_value=fresh),
             ):
-                first = pipeline.load_or_build_source_pages(source, 200, job)
+                first, _ = pipeline._load_document_source(source, 200, job)
                 self.assertEqual(first[0][0]["id"], "fresh")
                 self.assertEqual(assets.call_count, 1)
-                pipeline.load_or_build_source_pages(source, 200, job)
+                pipeline._load_document_source(source, 200, job)
                 self.assertEqual(assets.call_count, 1)
                 source.write_bytes(b"changed PDF bytes")
-                pipeline.load_or_build_source_pages(source, 200, job)
+                pipeline._load_document_source(source, 200, job)
                 self.assertEqual(assets.call_count, 2)
 
     def test_failed_sentence_repair_preserves_output_and_completed_translation_cache(self):
@@ -311,7 +311,7 @@ class DocumentExecutionTests(unittest.TestCase):
                 if entry == "parallel":
                     result = json.loads((work / "parallel_translation_summary.json").read_text())[0]
                     self.assertEqual(result["qa"]["checked_blocks"], 2)
-                    self.assertEqual(result["qa"]["visual_checked_pages"], [2, 3])
+                    self.assertEqual(result["qa"]["checked_pages"], [2, 3])
                 else:
                     self.assertFalse((job / "backtranslate_report.json").exists())
 

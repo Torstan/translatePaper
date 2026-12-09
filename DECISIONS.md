@@ -2,7 +2,7 @@
 
 ## Shared evidence for source coverage and protected geometry
 
-Accepted 2026-12-08. Source classification determines whether a block needs
+Accepted 2026-12-08 (partially superseded 2026-12-09 by [Single-layer plan validation and retirement of parallel ownership/QA/policy subsystems](#single-layer-plan-validation-and-retirement-of-parallel-ownershipqapolicy-subsystems) for the separate `ownership.py` and `qa_visual.py` layers; the shared trivial-content, protected-overlap, native-image overlay, and running-header evidence rules remain active). Source classification determines whether a block needs
 coverage. Both ownership validation and the final ledger use that decision.
 Decorated page numbers can be skipped. Four-digit numbers require coverage.
 
@@ -85,7 +85,7 @@ required.
 
 ## Retirement of paper-specific repair heuristics and single-owner QA/layout boundaries
 
-Accepted 2026-12-09. Paper-specific repair heuristics with zero active
+Accepted 2026-12-09 (partially superseded 2026-12-09 by [Single-layer plan validation and retirement of parallel ownership/QA/policy subsystems](#single-layer-plan-validation-and-retirement-of-parallel-ownershipqapolicy-subsystems) for `ownership.py`, `qa_visual.py`, and the `layout_role`/`font_policy` policy tables; the heuristic retirements, single-pass XML extraction, and shared backtranslation sampling remain active). Paper-specific repair heuristics with zero active
 golden-fixture coverage are retired, and duplicated layout/QA responsibilities
 are collapsed to single owners:
 
@@ -125,3 +125,50 @@ the layout/validation state space and cause recurring contract drift across
 git history; revisit any retired heuristic only when an offline golden page
 fixture under `tests/fixtures/pdf_render/` demonstrates a general document-class
 defect that existing layout and ownership rules cannot solve.
+
+## Single-layer plan validation and retirement of parallel ownership/QA/policy subsystems
+
+Accepted 2026-12-09. To eliminate parallel state models, triple-redundant
+validation passes, and paper-specific heuristics across `classify.py`,
+`regions.py`, `ownership.py`, `render_plan.py`, `layout.py`, `qa_visual.py`,
+and `pipeline.py`, four over-engineered subsystems are retired or consolidated
+(partially superseding [Shared evidence for source coverage and protected geometry](#shared-evidence-for-source-coverage-and-protected-geometry)
+and [Retirement of paper-specific repair heuristics and single-owner QA/layout boundaries](#retirement-of-paper-specific-repair-heuristics-and-single-owner-qalayout-boundaries)):
+
+1. **Retired `ownership.py` and `mixed_visual_body_split`**: `PageComponent`,
+   `ownership_ledger`, `ownership_validation`, unused `confidence` tiers, and
+   parent/child mixed visual-body splitting are removed. Visual region merging
+   now lives in `regions.merge_visual_regions`, and render-layer exclusivity
+   (no block rendered in both image and text layers; visual clips cannot
+   overcapture translated text source boxes) is checked directly inside
+   `render_plan.validate_plan_exclusivity` / `validate_plan_layout`.
+2. **Retired `qa_visual.py` and offline `render_plan_from_json` deserialization**:
+   Mandatory bounds, protected-overlap, text-overlap, style, coverage, and
+   text-fit checks run once in `pipeline.validate_final_page_plan` before PDF
+   drawing. Optional QA (`pipeline.run_qa_for_job`) adds blank-clip detection
+   (via PyMuPDF `get_pixmap`, removing `pdftocairo` whole-PDF PNG rendering),
+   output PDF page-count checks, and translation-quality checks into a single
+   `deterministic_quality_report.json/.md` + `qa_summary.json` alongside
+   `backtranslate_report.json/.md`. `page-NNN.render-plan.json` remains a
+   one-way diagnostic snapshot.
+3. **Retired `source_adapted` font guessing, `layout_role`/`font_policy` tables,
+   and `TextSpan` range tracking**: Layout runs in a single pass
+   (`pipeline.layout_page_plan`) using fixed `DOCUMENT_STYLES` hierarchy with
+   compact body shrink (`5.0pt..9.2pt`) on overflow. Exact-once translation
+   conservation, punctuation/case preservation, and source order are verified
+   directly in `pipeline.validate_plan_text_content` over connected source-ID
+   item groups without maintaining per-item `text_spans`.
+4. **Retired remaining paper-specific heuristics**: Hardcoded ACM TOPLAS
+   `journal_footer` rules (and OCR typos), Doxygen comment detection,
+   paper-specific pseudocode/formula tokens, and hardcoded Chinese punctuation
+   injection are removed in favor of compact, general classifiers in
+   `classify.py` and `regions.py`.
+
+Alternative considered: keeping `ownership.py`, `qa_visual.py`, and
+`render_plan_from_json` as compatibility layers. Rejected because maintaining
+three parallel representations of block ownership and three validation wrappers
+drives recurring change amplification without production callers. Reversal is
+moderate (restoring retired modules from git history before this decision);
+revisit only when a real offline CLI consumer requires loading saved JSON plans
+or a reproducible fixture demonstrates a general defect that single-layer plan
+validation and layout cannot express.

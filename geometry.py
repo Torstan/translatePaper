@@ -1,6 +1,5 @@
 """Rectangle operations independent of content type and rendering policy."""
 
-import math
 from collections.abc import Sequence
 
 
@@ -55,21 +54,6 @@ def clamp_bbox(box, page_size):
 
 def clamped_expanded_bbox(box, page_size, pad_x: float = 0.0, pad_y: float = 0.0):
     return clamp_bbox(expanded_bbox(box, pad_x, pad_y), page_size)
-
-
-def page_to_pixel_crop_box(image_size, bbox, page_size) -> tuple[int, int, int, int]:
-    """Round outwards to include every source pixel touched by a page rectangle."""
-    width, height = image_size
-    page_width, page_height = page_size
-    if page_width <= 0 or page_height <= 0:
-        return 0, 0, 0, 0
-    scale_x, scale_y = width / page_width, height / page_height
-    return (
-        max(0, math.floor(bbox[0] * scale_x)),
-        max(0, math.floor(bbox[1] * scale_y)),
-        min(width, math.ceil(bbox[2] * scale_x)),
-        min(height, math.ceil(bbox[3] * scale_y)),
-    )
 
 
 def bbox_intersection(

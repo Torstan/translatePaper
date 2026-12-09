@@ -25,11 +25,11 @@ def set_work_dir(work_dir: Path):
 
 
 def select_pdfs(source_dir: Path, includes: list[str], max_documents: int) -> list[Path]:
-    pdf_paths = sorted(source_dir.glob("*.pdf"))
+    pdfs = sorted(source_dir.glob("*.pdf"))
     if includes:
-        include_set = set(includes)
-        pdf_paths = [pdf for pdf in pdf_paths if pdf.name in include_set or pdf.stem in include_set]
-    return pdf_paths[:max_documents] if max_documents else pdf_paths
+        inc = set(includes)
+        pdfs = [p for p in pdfs if p.name in inc or p.stem in inc]
+    return pdfs[:max_documents] if max_documents else pdfs
 
 
 def write_summary(results: list[dict]):
@@ -41,8 +41,8 @@ def write_summary(results: list[dict]):
             qa = dict(qa)
             if "plan_artifact_paths" in qa:
                 qa["plan_artifact_paths"] = sorted({str(p) for p in qa["plan_artifact_paths"]})
-            if "visual_checked_pages" in qa:
-                qa["visual_checked_pages"] = sorted({int(p) for p in qa["visual_checked_pages"]})
+            if "checked_pages" in qa:
+                qa["checked_pages"] = sorted({int(p) for p in qa["checked_pages"]})
             entry["qa"] = qa
         normalized.append(entry)
     SUMMARY_JSON.write_text(json.dumps(normalized, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -57,17 +57,8 @@ def write_summary(results: list[dict]):
             lines.append(f"- deterministic_issue_count: {qa.get('deterministic_issue_count', 0)}")
             lines.extend(f"- deterministic_issue: {issue}" for issue in qa.get("deterministic_issues", [])[:5])
             lines.extend(f"- plan_artifact: {path}" for path in qa.get("plan_artifact_paths", []))
-            if "visual_issue_count" in qa:
-                for key, default in (("visual_issue_count", 0), ("visual_error_count", 0), ("visual_warning_count", 0),
-                                     ("visual_report_json", ""), ("visual_report_md", "")):
-                    lines.append(f"- {key}: {qa.get(key, default)}")
-                if checked := qa.get("visual_checked_pages", []):
-                    lines.append("- visual_checked_pages: " + ", ".join(str(p) for p in checked))
-                if "visual_highest_severity" in qa:
-                    lines.append(f"- visual_highest_severity: {qa['visual_highest_severity']}")
-                for issue in qa.get("visual_highest_severity_issues", [])[:5]:
-                    sids = ", ".join(issue.get("source_ids", []))
-                    lines.append(f"- visual_issue: page {int(issue.get('page_num', 0)):03d} [{issue.get('severity', '')}] {issue.get('category', '')}: {issue.get('message', '')}" + (f" source_ids={sids}" if sids else ""))
+            if checked := qa.get("checked_pages", []):
+                lines.append("- checked_pages: " + ", ".join(str(p) for p in checked))
             lines.extend([f"- checked_blocks: {qa['checked_blocks']}", f"- worst_score: {qa['worst_score']}"])
             lines.extend(f"- {w['id']} score={w['score']}" for w in qa["worst_items"])
         lines.append("")
