@@ -59,8 +59,7 @@ Draft builders and individual repairs remain implementation/testing helpers.
 `ledger` and `protected_boxes` are derived from the current render items and
 must not be updated separately. Layout resolves text-fragment relationships
 before moving boxes, so compaction cannot turn independent paragraphs into
-continuations. A new image fallback triggers another protection check only
-when it adds an obstacle.
+continuations.
 Layout planning and
 visual QA share the same protected-region overlap predicate (over 6pt vertically
 and over 5% of the smaller box's area) and text-overlap predicate. Shared source
@@ -162,8 +161,9 @@ after PDF writing; rejection by optional QA does not yet remove or roll back
 that PDF.
 
 Drawing and offline visual QA enforce the same style roles and font bounds.
-Render items record `layout_role` for flow/split relationships and `font_policy`
-for document, source-adapted, compact-flow, or dense-row sizing. These fields
+Render items record `layout_role` (`normal`, `body_flow`, `mixed_visual_body`,
+or `journal_footer`) for flow/split relationships and `font_policy` (`document`,
+`source_adapted`, or `compact_body_flow`) for sizing. These fields
 control layout and validation; `fallback_reason` is diagnostic text.
 Role splits still check their permitted styles and font sizes. Source-adapted
 sizes have per-style limits; compact body text has the existing 5pt minimum.

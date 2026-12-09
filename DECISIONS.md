@@ -82,3 +82,46 @@ real fixtures. Reversal is straightforward from git history if a concrete
 scanned-PDF or multi-paragraph-split fixture later demonstrates a need; revisit
 only with an offline reproducing fixture and vendored dependencies where
 required.
+
+## Retirement of paper-specific repair heuristics and single-owner QA/layout boundaries
+
+Accepted 2026-12-09. Paper-specific repair heuristics with zero active
+golden-fixture coverage are retired, and duplicated layout/QA responsibilities
+are collapsed to single owners:
+
+1. **Retired dormant post-processing heuristics** (`pipeline.py`, `classify.py`,
+   `layout.py`, `render_plan.py`): `repair_numbered_enumeration_flow` (including
+   leading-continuation transfer), `drop_redundant_short_body_fragments`,
+   `embedded_heading` splitting and validation,
+   `convert_unfit_nonprose_text_to_image_clips`, `callout` and
+   `dense_visual_row` layout/font policies, `book_chapter_heading_ids`,
+   `is_garbled_latin_fragment`, `build_heuristic_toc` (while keeping source-PDF
+   outline copying), and bbox-margin reconstruction in cross-page sentence
+   splitting (while keeping cross-page sentence repair using
+   `source_analysis_by_page`).
+2. **Unified layout and font policies** (`layout.py`, `render_plan.py`):
+   `layout_role` is narrowed to `normal`, `body_flow`, `mixed_visual_body`, and
+   `journal_footer`; `font_policy` is narrowed to `document`, `source_adapted`,
+   and `compact_body_flow`. `layout.fit_compact_body_flow_items` is the sole
+   compact-body shrink pass, and `wrap_mixed_pdf_text` wraps tokens
+   incrementally rather than re-measuring line prefixes quadratically.
+3. **Single-owner ownership, QA, and extraction boundaries** (`ownership.py`,
+   `qa_visual.py`, `qa_semantic.py`, `backtranslate_check.py`, `pipeline.py`):
+   `ownership.py` owns component-level visual overcapture (checking clip
+   expansion beyond `source_bbox` in `validate_render_layer_exclusivity`) and
+   pre-layout `clip_bbox` undercapture (emitted as warning in
+   `validate_ownership`); `qa_visual.detect_image_clip_boundary_issues` checks
+   pixel-level clip boundaries and consumes ownership diagnostics without
+   duplicating bbox overcapture/undercapture checks. `qa_semantic.run_backtranslation_qa` is
+   shared by both `pipeline.py` and `backtranslate_check.py` using deterministic
+   uniform-stride sampling instead of the custom `classify_block` heuristic.
+   `pipeline._parse_bbox_xml` extracts blocks and line rows in one XML pass, and
+   `translate_document` reads page dimensions in one PDF open.
+
+Alternative considered: keeping the retired heuristics behind optional CLI flags
+or compatibility wrappers. Rejected because dormant passes and splitters expand
+the layout/validation state space and cause recurring contract drift across
+`pipeline.py`, `layout.py`, and `qa_visual.py`. Reversal is straightforward from
+git history; revisit any retired heuristic only when an offline golden page
+fixture under `tests/fixtures/pdf_render/` demonstrates a general document-class
+defect that existing layout and ownership rules cannot solve.

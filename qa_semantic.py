@@ -64,36 +64,32 @@ def build_report(original_map, translations, backtranslations):
     return report
 
 
-def classify_block(text: str):
-    stripped = text.strip()
-    if not stripped:
-        return "empty"
-    if re.match(r"^(?:abstract|introduction|conclusion|references)\b", stripped, re.I) or (stripped.endswith(":") and len(stripped) <= 120):
-        return "section_header"
-    return "short" if len(stripped) <= 80 and "\n" not in stripped else "body"
-
-
 def choose_items_for_qa(original_map, translations, mode: str, sample_size: int):
+    del original_map
     all_items = [{"id": block_id, "translation": text} for block_id, text in translations.items()]
     if mode == "all" or len(all_items) <= sample_size:
         return all_items
-    scored = []
-    for block_id, text in translations.items():
-        original = original_map.get(block_id, "")
-        page_match = re.match(r"p(\d{3})b", block_id)
-        page_num = int(page_match.group(1)) if page_match else 0
-        block_type = classify_block(original)
-        priority = (5 if page_num <= 2 else 0) + (4 if block_type == "section_header" else 2 if block_type == "short" else 0) + (4 if "abstract" in original.lower() else 0)
-        scored.append((priority, len(original), page_num, block_id, text))
-    scored.sort(key=lambda item: (-item[0], item[2], item[1], item[3]))
-    head_count = min(sample_size // 2, len(scored))
-    chosen = [{"id": item[3], "translation": item[4]} for item in scored[:head_count]]
-    chosen_ids = {item["id"] for item in chosen}
+    if sample_size <= 0:
+        return []
+    stride = max(1, math.ceil(len(all_items) / sample_size))
+    chosen = all_items[::stride][:sample_size]
     if len(chosen) < sample_size:
-        remaining = [item for item in scored if item[3] not in chosen_ids]
-        stride = max(1, math.ceil(len(remaining) / max(1, sample_size - len(chosen))))
-        chosen.extend({"id": item[3], "translation": item[4]} for item in remaining[::stride][: sample_size - len(chosen)])
+        chosen_ids = {item["id"] for item in chosen}
+        chosen.extend([item for item in all_items if item["id"] not in chosen_ids][: sample_size - len(chosen)])
     return chosen
+
+
+def run_backtranslation_qa(
+    original_map, translations, job_dir: Path, *, mode: str = "sample", sample_size: int = 80,
+    batch_chars: int = 7000, model: str = "gpt-5.5", reasoning_effort: str = "low", retries: int = 3,
+):
+    items = choose_items_for_qa(original_map, translations, mode, sample_size)
+    sampled = {item["id"]: item["translation"] for item in items}
+    backtranslations = run_backtranslation(items, batch_chars, job_dir, model=model, reasoning_effort=reasoning_effort, retries=retries)
+    report = build_report(original_map, sampled, backtranslations)
+    (job_dir / "backtranslate_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_markdown(report, job_dir / "backtranslate_report.md")
+    return report
 
 
 def write_markdown(report, path: Path):

@@ -1,24 +1,16 @@
-from pathlib import Path
-
 from geometry import bbox_intersection
 from layout import (
-    TextStyle, drawable_pdf_line_tokens, load_fitz, pdf_token_font, pdf_token_fontfile,
+    TextStyle, drawable_pdf_line_tokens, load_fitz, pdf_token_font_spec,
     pdf_token_width, render_text_style_name, text_box_fit_plan, text_style,
 )
 from render_plan import TEXT_RENDER_KINDS, VECTOR_BODY_COLOR, RenderItem
-from regions import grouped_image_row_clips, image_info_preserve_bbox, valid_image_insert_bbox
+from regions import grouped_image_row_clips, image_info_preserve_bbox
 
 
-def insert_vector_textbox(
-    page, fitz, rect, text: str, font_size: float, color, *,
-    line_height_factor: float = 1.22, paragraph_spacing: float = 0.0,
-    min_line_height_factor: float | None = None, min_paragraph_spacing: float | None = None,
-    style: TextStyle | None = None,
-):
+def insert_vector_textbox(page, fitz, rect, text: str, font_size: float, color, *, style: TextStyle | None = None):
     if not text.strip() or rect.is_empty:
         return True
-    fit_style = style or TextStyle(font_size, line_height_factor, paragraph_spacing, min_line_height_factor, min_paragraph_spacing)
-    plan = text_box_fit_plan(fitz, text, rect.width, rect.height, fit_style, font_size=font_size)
+    plan = text_box_fit_plan(fitz, text, rect.width, rect.height, style or text_style("body"), font_size=font_size)
     if plan is None:
         return False
     draw_mixed_pdf_lines(page, fitz, rect, plan.lines, plan.font_size, plan.font_size * plan.line_height_factor, color, paragraph_spacing=plan.paragraph_spacing)
@@ -37,9 +29,8 @@ def draw_mixed_pdf_lines(page, fitz, rect, lines, font_size: float, line_height:
         for token in drawable_pdf_line_tokens(line):
             if not token:
                 continue
-            fontfile = pdf_token_fontfile(token)
-            kwargs = {"fontfile": fontfile} if fontfile else {}
-            page.insert_text((x, y), token, fontsize=font_size, fontname=pdf_token_font(token), color=color, **kwargs)
+            fontname, fontfile = pdf_token_font_spec(token)
+            page.insert_text((x, y), token, fontsize=font_size, fontname=fontname, color=color, **({"fontfile": fontfile} if fontfile else {}))
             x += pdf_token_width(fitz, token, font_size)
         y += line_height
 
@@ -47,17 +38,17 @@ def draw_mixed_pdf_lines(page, fitz, rect, lines, font_size: float, line_height:
 def source_image_items(src_page, page_num: int) -> list[RenderItem]:
     """Choose image resources from source PDF facts before layout or drawing."""
     page_area = max(1.0, src_page.rect.get_area())
-    entries = []
-    for index, info in enumerate(src_page.get_image_info(xrefs=True)):
-        bbox = image_info_preserve_bbox(info, page_area)
-        if bbox is not None and valid_image_insert_bbox(bbox) and (clipped := bbox_intersection(bbox, src_page.rect)) is not None:
-            entries.append({"index": index, "info": info, "bbox": clipped})
-
+    entries = [
+        {"index": index, "info": info, "bbox": clipped}
+        for index, info in enumerate(src_page.get_image_info(xrefs=True))
+        if (bbox := image_info_preserve_bbox(info, page_area)) is not None and (clipped := bbox_intersection(bbox, src_page.rect)) is not None
+    ]
     items, grouped_indices = [], set()
     for clip in grouped_image_row_clips(entries, (src_page.rect.width, src_page.rect.height)):
-        if valid_image_insert_bbox(clip["bbox"]):
+        bx = clip["bbox"]
+        if bx[2] > bx[0] and bx[3] > bx[1]:
             items.append(RenderItem("original_image_clip", [f"p{page_num:03d}i{i:04d}" for i in sorted(clip["indices"])],
-                                    tuple(clip["bbox"]), fallback_reason="native_image_row", source_image_xref=0))
+                                    tuple(bx), fallback_reason="native_image_row", source_image_xref=0))
             grouped_indices.update(clip["indices"])
 
     for entry in entries:
@@ -78,29 +69,18 @@ def source_image_items(src_page, page_num: int) -> list[RenderItem]:
 
 def insert_source_clip(src_page, out_page, fitz, bbox, dpi: int):
     rect = fitz.Rect(bbox)
-    if rect.is_empty:
-        return
-    pix = src_page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0), clip=rect, alpha=False)
-    out_page.insert_image(rect, pixmap=pix, keep_proportion=False)
+    if not rect.is_empty:
+        out_page.insert_image(rect, pixmap=src_page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0), clip=rect, alpha=False), keep_proportion=False)
 
 
-def source_page_image_path(job_paths, page_num: int) -> Path | None:
-    pages_dir = job_paths.get("pages_dir") if job_paths else None
-    if not pages_dir:
-        return None
-    path = Path(pages_dir) / f"page-{page_num:03d}.png"
-    return path if path.exists() else None
-
-
-def render_plan_item(out_page, src_page, fitz, item: RenderItem, dpi: int, source_image_path: Path | None = None):
-    del source_image_path
+def render_plan_item(out_page, src_page, fitz, item: RenderItem, dpi: int):
     rect = fitz.Rect(item.bbox)
     if item.kind in TEXT_RENDER_KINDS:
         style = text_style(render_text_style_name(item))
         color = item.color if item.kind == "translated_text" else VECTOR_BODY_COLOR
-        if insert_vector_textbox(out_page, fitz, rect, item.text, item.font_size or style.font_size, color, style=style):
-            return
-        raise RuntimeError(f"text item {item.source_ids or item.fallback_reason} did not fit during render")
+        if not insert_vector_textbox(out_page, fitz, rect, item.text, item.font_size or style.font_size, color, style=style):
+            raise RuntimeError(f"text item {item.source_ids or item.fallback_reason} did not fit during render")
+        return
     if item.kind == "original_image_clip":
         if item.source_image_xref:
             stream = src_page.parent.extract_image(item.source_image_xref).get("image")

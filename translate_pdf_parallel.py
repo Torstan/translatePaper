@@ -32,27 +32,22 @@ def select_pdfs(source_dir: Path, includes: list[str], max_documents: int) -> li
     return pdf_paths[:max_documents] if max_documents else pdf_paths
 
 
-def normalize_summary_results(results: list[dict]) -> list[dict]:
+def write_summary(results: list[dict]):
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
     normalized = []
     for item in results:
         entry = dict(item)
         if isinstance(qa := entry.get("qa"), dict):
             qa = dict(qa)
             if "plan_artifact_paths" in qa:
-                qa["plan_artifact_paths"] = pipeline.normalize_artifact_paths(qa["plan_artifact_paths"])
+                qa["plan_artifact_paths"] = sorted({str(p) for p in qa["plan_artifact_paths"]})
             if "visual_checked_pages" in qa:
                 qa["visual_checked_pages"] = sorted({int(p) for p in qa["visual_checked_pages"]})
             entry["qa"] = qa
         normalized.append(entry)
-    return normalized
-
-
-def write_summary(results: list[dict]):
-    TMP_DIR.mkdir(parents=True, exist_ok=True)
-    results = normalize_summary_results(results)
-    SUMMARY_JSON.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    SUMMARY_JSON.write_text(json.dumps(normalized, ensure_ascii=False, indent=2), encoding="utf-8")
     lines = ["# Parallel PDF Translation Summary", ""]
-    for item in results:
+    for item in normalized:
         lines.extend([f"## {Path(item['pdf']).name}", "", f"- status: {item['status']}"])
         if "output" in item:
             lines.append(f"- output: {item['output']}")
@@ -72,8 +67,7 @@ def write_summary(results: list[dict]):
                     lines.append(f"- visual_highest_severity: {qa['visual_highest_severity']}")
                 for issue in qa.get("visual_highest_severity_issues", [])[:5]:
                     sids = ", ".join(issue.get("source_ids", []))
-                    suffix = f" source_ids={sids}" if sids else ""
-                    lines.append(f"- visual_issue: page {int(issue.get('page_num', 0)):03d} [{issue.get('severity', '')}] {issue.get('category', '')}: {issue.get('message', '')}{suffix}")
+                    lines.append(f"- visual_issue: page {int(issue.get('page_num', 0)):03d} [{issue.get('severity', '')}] {issue.get('category', '')}: {issue.get('message', '')}" + (f" source_ids={sids}" if sids else ""))
             lines.extend([f"- checked_blocks: {qa['checked_blocks']}", f"- worst_score: {qa['worst_score']}"])
             lines.extend(f"- {w['id']} score={w['score']}" for w in qa["worst_items"])
         lines.append("")

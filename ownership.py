@@ -65,19 +65,20 @@ class OwnershipValidationResult:
 
 
 def _round_box(bbox) -> list[float]:
-    return [round(float(value), 3) for value in bbox]
+    return [round(float(v), 3) for v in bbox]
 
 
 def _box_union(boxes) -> tuple[float, float, float, float]:
-    normalized = [tuple(float(v) for v in box) for box in boxes if box is not None]
-    return bounding_box_union(normalized) if normalized else (0.0, 0.0, 0.0, 0.0)
+    pts = [tuple(float(v) for v in b) for b in boxes if b is not None]
+    return bounding_box_union(pts) if pts else (0.0, 0.0, 0.0, 0.0)
 
 
 def bboxes_are_same_visual_cluster(left, right) -> bool:
     min_w = max(1.0, min(float(left[2]) - float(left[0]), float(right[2]) - float(right[0])))
-    if bbox_overlap_width(left, right) < min_w * 0.45:
-        return False
-    return bbox_overlap_height(left, right) > 0 or 0 <= max(float(right[1]) - float(left[3]), float(left[1]) - float(right[3])) <= 10.0
+    return (
+        bbox_overlap_width(left, right) >= min_w * 0.45
+        and (bbox_overlap_height(left, right) > 0 or 0 <= max(float(right[1]) - float(left[3]), float(left[1]) - float(right[3])) <= 10.0)
+    )
 
 
 def page_component_to_json(c: PageComponent) -> dict:
@@ -91,8 +92,7 @@ def page_component_to_json(c: PageComponent) -> dict:
 
 def ownership_issue_to_json(issue: OwnershipIssue) -> dict:
     return {
-        "bboxes": [_round_box(b) for b in issue.bboxes],
-        "component_ids": sorted(str(c) for c in issue.component_ids),
+        "bboxes": [_round_box(b) for b in issue.bboxes], "component_ids": sorted(str(c) for c in issue.component_ids),
         "issue_code": issue.issue_code, "message": issue.message, "page_num": int(issue.page_num),
         "severity": issue.severity, "source_ids": sorted(str(s) for s in issue.source_ids),
     }
@@ -111,7 +111,7 @@ def ownership_ledger_to_json(page_number: int, components: list[PageComponent]) 
         {"component_id": c.component_id, "component_kind": c.component_kind, "confidence": c.confidence,
          "page_number": int(page_number), "reason_codes": sorted(str(r) for r in c.reason_codes), "source_id": sid}
         for c in components for sid in set(c.source_ids)
-    ], key=lambda entry: (entry["source_id"], entry["component_id"]))
+    ], key=lambda e: (e["source_id"], e["component_id"]))
 
 
 def components_by_source_id(components: list[PageComponent]) -> dict[str, list[PageComponent]]:
@@ -236,6 +236,9 @@ def merge_visual_regions(regions: list[dict]) -> list[dict]:
             target["bbox"] = _box_union([target.get("bbox") or target["source_bbox"], cur.get("bbox") or cur["source_bbox"]])
         if target.get("mixed_body_bbox") is not None or cur.get("mixed_body_bbox") is not None:
             target["mixed_body_bbox"] = _box_union([target.get("mixed_body_bbox"), cur.get("mixed_body_bbox")])
+        for flag in ("has_code_seed", "has_code_comment_seed", "has_caption_seed", "has_row_cell_seed"):
+            if cur.get(flag):
+                target[flag] = True
     return merged
 
 

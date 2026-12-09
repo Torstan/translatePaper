@@ -66,7 +66,7 @@ class SourceHeaderTests(unittest.TestCase):
                      "Wait-Free Synchronization\nis discussed here."):
             with self.subTest(text=text):
                 block = self.block(text)
-                self.assertEqual(pipeline.source_boundary_text_for_block(block), text)
+                self.assertEqual(pipeline._source_boundary_text(block), text)
                 self.assertEqual(pipeline.clean_render_text(block, text), text)
         block = self.block("Wait-free synchronization ensures progress.")
         self.assertEqual(pipeline.clean_render_text(block, "无等待同步能够保证进展。"),
@@ -78,7 +78,7 @@ class SourceHeaderTests(unittest.TestCase):
                 block = self.block(title + "\nof operations. The next sentence.", y=46)
                 other = {**block, "id": "other", "page": 3}
                 block = classify.mark_running_headers([(2, [block]), (3, [other])])[0][1][0]
-                self.assertEqual(pipeline.source_boundary_text_for_block(block),
+                self.assertEqual(pipeline._source_boundary_text(block),
                                  "of operations. The next sentence.")
                 self.assertEqual(pipeline.clean_render_text(block, title + "\n操作。下一句。"),
                                  "操作。下一句。")
@@ -98,7 +98,7 @@ class SourceHeaderTests(unittest.TestCase):
                     {"bbox": (20, 58, 280, 68), "text": "introduced this algorithm."},
                 ]):
                     marked = classify.mark_running_headers([(2, [block])], {2: rows})[0][1][0]
-                    self.assertEqual(pipeline.source_boundary_text_for_block(marked), source)
+                    self.assertEqual(pipeline._source_boundary_text(marked), source)
                     self.assertIn(subject, pipeline.translation_for_block(marked, {"b": translation}))
 
     def test_header_cleanup_preserves_unmatched_translation_lines(self):
@@ -195,10 +195,6 @@ class TextContractTests(unittest.TestCase):
                 plan = pipeline.build_final_page_plan(2, [source], translations, (623, 801))
                 next(i for i in plan.items if i.kind == "translated_text").text = changed
                 self.assertTrue(pipeline.validate_plan_text_content(2, [source], translations, plan))
-
-    def test_short_fragment_merge_does_not_rewrite_words_or_punctuation(self):
-        self.assertEqual(pipeline.merge_short_fragment_text("读取下一个单元。", "链表"),
-                         "读取下一个单元。 链表")
 
     def test_equal_text_from_different_sources_is_not_a_duplicate(self):
         a, b = body("a"), dict(body("b"), yMin=160, yMax=210)

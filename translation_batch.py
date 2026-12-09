@@ -32,6 +32,14 @@ def _atomic_write_json(path: Path, payload) -> None:
     tmp.replace(path)
 
 
+def _validate_cached_map(cached, expected_ids: set[str]) -> dict[str, str] | None:
+    if not isinstance(cached, dict) or set(cached) != expected_ids:
+        return None
+    if not all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in cached.items()):
+        return None
+    return {k: normalize_translation(v) for k, v in cached.items()}
+
+
 def run_batches(
     batches: list[TranslationBatch], job_paths, *, model: str,
     reasoning_effort: str = "low", retries: int = 3, workers: int = 1, retranslate: bool = False,
@@ -56,14 +64,7 @@ def run_batches(
     accepted_requests, todo = {}, []
     for batch in batches:
         key = request_keys[batch.prefix]
-        cached = cached_requests.get(key)
-        try:
-            result = validate_translation_payload(
-                {"items": [{"id": bid, "translation": val} for bid, val in cached.items()]},
-                {item["id"] for item in batch.items},
-            ) if isinstance(cached, dict) else None
-        except ValueError:
-            result = None
+        result = _validate_cached_map(cached_requests.get(key), {item["id"] for item in batch.items})
         if result is None:
             todo.append(batch)
         else:

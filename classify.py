@@ -41,16 +41,13 @@ STANDALONE_HEADING_NUMBER_RE = re.compile(r"\d+(?:\.\d+)*\.?")
 _NON_HEADING_PAIR_CLASSES = {
     "page_number", "header_footer", "journal_footer", "reference", "figure_region", "formula_region",
 }
-PSEUDOCODE_COMPACT_MARKERS = (
+_PSEUDOCODE_MARKERS = (
     ":=", "returns(", "return(", "decide(", "universal(", "endif", "endfor",
     "enddecide", "foreachprocess", "mine:", "inv:",
+    "create(", "endwhile", "new:", "before:", "after:",
+    "swap(", "deq(", "enq(", "peek(", "forqin", "thenreturn", "elsereturn", "seq:",
 )
-_PSEUDOCODE_LINE_MARKERS = PSEUDOCODE_COMPACT_MARKERS + ("create(", "endwhile", "new:", "before:", "after:")
-_PSEUDOCODE_ROW_MARKERS = PSEUDOCODE_COMPACT_MARKERS + (
-    "swap(", "deq(", "enq(", "peek(", "forqin", "thenreturn", "elsereturn",
-    "new:create", "before:create", "after:null", "seq:",
-)
-_CODE_LINE_PATTERNS = tuple(re.compile(pattern) for pattern in (
+_CODE_LINE_PATTERNS = tuple(re.compile(p) for p in (
     r"^(?:import\s+[A-Za-z_][\w.]*(?:\s+as\s+[A-Za-z_]\w*)?$|from\s+[A-Za-z_][\w.]*\s+import\s+.+)",
     r"^(?:[A-Za-z_][\w.-]*\s+)?--?[A-Za-z0-9][\w-]*(?:[=\s]\S+)*\s*\\?$",
     r"\b(?:reinterpret_cast|static_cast|sizeof|cuda::|std::|__global__|__launch_bounds__)\b",
@@ -61,7 +58,7 @@ _CODE_LINE_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r"\b(?:if|while|for|switch)\s*\(",
     r"^(?:auto|const|static|std::|nixl_[A-Za-z_]+)\b",
 ))
-_BLOCK_ONLY_CODE_PATTERNS = tuple(re.compile(pattern) for pattern in (
+_BLOCK_ONLY_CODE_PATTERNS = tuple(re.compile(p) for p in (
     r"^[A-Za-z_][A-Za-z0-9_.-]*:\s*(?:[A-Za-z0-9_.-]+|true|false|\.\.\.|\{.*)?$",
     r"^(?:#\s*[.\s]{8,}$|/\S+|\d+(?:\.\d+)?%\s+\S+)",
     r"\.so(?:\.\d+)?\b",
@@ -142,21 +139,21 @@ def is_standalone_equation_label(text: str) -> bool:
     return bool(re.fullmatch(r"\(\d{1,2}\)", re.sub(r"\s+", "", normalize_text(text))))
 
 
+def _is_prose_is_clause(text: str, word_count: int, symbol_count: int, min_words: int, max_symbols: int) -> bool:
+    return word_count >= min_words and bool(re.search(r"\bis\b", text, flags=re.I)) and symbol_count <= max_symbols
+
+
 def is_formula_like(text: str) -> bool:
     stripped = normalize_text(text)
     if not stripped or re.fullmatch(r"https?://\S+", stripped, flags=re.I):
         return False
     compact = re.sub(r"\s+", "", stripped)
-    lower_compact = compact.lower()
-    if re.fullmatch(r"\(\d{1,2}\)|i[∈e]s", lower_compact):
+    lower = compact.lower()
+    if re.fullmatch(r"\(\d{1,2}\)|i[∈e]s", lower) or any(t in lower for t in ("argmin", "available_bw", "segment_size*cwnd")):
         return True
-    if any(term in lower_compact for term in ("argmin", "available_bw", "segment_size*cwnd")):
-        return True
-    symbol_count = len(re.findall(r"[=+\-−*/_|{}()[\]<>≤≥∈∉∑Σαβγπσϕφμ]", compact))
-    word_count = len(re.findall(r"[A-Za-z]{3,}", stripped))
-    if word_count >= 3 and re.search(r"\bis\b", stripped, flags=re.I) and symbol_count <= 4:
-        return False
-    return len(compact) >= 8 and symbol_count >= 3 and word_count <= 3
+    symbols = len(re.findall(r"[=+\-−*/_|{}()[\]<>≤≥∈∉∑Σαβγπσϕφμ]", compact))
+    words = len(re.findall(r"[A-Za-z]{3,}", stripped))
+    return not _is_prose_is_clause(stripped, words, symbols, 3, 4) and len(compact) >= 8 and symbols >= 3 and words <= 3
 
 
 def is_formula_or_code_block(text: str) -> bool:
@@ -165,14 +162,13 @@ def is_formula_or_code_block(text: str) -> bool:
         return False
     if is_code_listing_block(normalized) or is_formula_like(normalized):
         return True
-    symbol_count = len(re.findall(r"[=^∀∃<>≤≥∧∨()[\],]", normalized))
-    latin_count = len(re.findall(r"[A-Za-z]", normalized))
-    word_count = len(re.findall(r"[A-Za-z]{2,}", normalized))
-    if (len(normalized) > 120 and word_count >= 12) or (word_count >= 2 and not re.search(r"[=^∀∃<>≤≥∧∨]", normalized)):
+    symbols = len(re.findall(r"[=^∀∃<>≤≥∧∨()[\],]", normalized))
+    words = len(re.findall(r"[A-Za-z]{2,}", normalized))
+    if (len(normalized) > 120 and words >= 12) or (words >= 2 and not re.search(r"[=^∀∃<>≤≥∧∨]", normalized)):
         return False
-    if word_count >= 4 and re.search(r"\bis\b", normalized, flags=re.I) and symbol_count < 8:
+    if _is_prose_is_clause(normalized, words, symbols, 4, 7):
         return False
-    return symbol_count >= 3 and latin_count <= max(30, len(normalized) * 0.8)
+    return symbols >= 3 and len(re.findall(r"[A-Za-z]", normalized)) <= max(30, len(normalized) * 0.8)
 
 
 def is_numeric_metric_cell(text: str) -> bool:
@@ -315,14 +311,6 @@ def looks_like_reference_item(text: str) -> bool:
     return any(looks_like_reference_item_line(line) for line in normalized.splitlines()) or _reference_match(normalized)[0]
 
 
-def starts_reference_item(text: str) -> bool:
-    normalized = normalize_text(text)
-    for line in normalized.splitlines():
-        if line.strip():
-            return looks_like_reference_item_line(line) or _reference_match(normalized)[1]
-    return False
-
-
 def is_journal_footer_text(text: str) -> bool:
     key = compact_alpha_text(text)
     return bool(
@@ -438,50 +426,35 @@ def block_looks_like_reference_continuation(block) -> bool:
         return True
     if len(text) > 360 and not ref_like:
         return False
-    lower = text.lower()
-    if any(cue in lower for cue in REFERENCE_VENUE_CUES) or re.search(r"\b(?:pages?\s+\d|pp\.\s*\d|arxiv:\d|abs/\d)", lower):
+    if REFERENCE_VENUE_CUE_RE.search(text) or _REFERENCE_LOCATOR_RE.search(text):
         return True
-    return len(text) <= 260 and bool(re.match(r"^[a-z][^.!?]{8,}[.!?]\s+(?:in|journal|proceedings|pages?)\b", lower))
+    return len(text) <= 260 and bool(re.match(r"^[a-z][^.!?]{8,}[.!?]\s+(?:in|journal|proceedings|pages?)\b", text.lower()))
 
 
 def reference_block_ids(blocks) -> set[str]:
     sorted_blocks = sorted(blocks, key=lambda item: (item["yMin"], item["xMin"]))
     heading_y = next((b["yMin"] for b in sorted_blocks if is_reference_heading(b.get("text", ""))), None)
     if heading_y is not None:
-        return {
-            b["id"] for b in sorted_blocks
-            if b["yMin"] >= heading_y and normalize_text(b.get("text", "")) and not is_page_number(normalize_text(b.get("text", "")))
-        }
-    seed_blocks = [
-        b for b in sorted_blocks
-        if (text := normalize_text(b.get("text", ""))) and not is_page_number(text)
-        and (starts_reference_item(text) or looks_like_reference_item(text))
-    ]
-    ids = {b["id"] for b in seed_blocks}
-    if not seed_blocks:
+        return {b["id"] for b in sorted_blocks if b["yMin"] >= heading_y and (t := normalize_text(b.get("text", ""))) and not is_page_number(t)}
+    seeds = [b for b in sorted_blocks if (t := normalize_text(b.get("text", ""))) and not is_page_number(t) and looks_like_reference_item(t)]
+    ids = {b["id"] for b in seeds}
+    if not seeds:
         return ids
     for b in sorted_blocks:
-        text = normalize_text(b.get("text", ""))
-        if text and not is_page_number(text) and b["id"] not in ids:
-            if block_looks_like_reference_continuation(b) and any(same_reference_column(b, seed) for seed in seed_blocks):
-                ids.add(b["id"])
+        t = normalize_text(b.get("text", ""))
+        if t and not is_page_number(t) and b["id"] not in ids and block_looks_like_reference_continuation(b) and any(same_reference_column(b, s) for s in seeds):
+            ids.add(b["id"])
     return ids
 
 
 def apply_reference_continuation(blocks, classes: dict[str, str], in_reference_section: bool):
-    non_page = [
-        b for b in sorted(blocks, key=lambda item: (item["yMin"], item["xMin"]))
-        if (text := normalize_text(b.get("text", ""))) and not is_page_number(text)
-    ]
+    non_page = [b for b in sorted(blocks, key=lambda item: (item["yMin"], item["xMin"])) if (t := normalize_text(b.get("text", ""))) and not is_page_number(t)]
     top_blocks = [b for b in non_page[:8] if b["yMin"] <= 260.0]
     force_reference_page = in_reference_section and any(
-        starts_reference_item(b.get("text", "")) or looks_like_reference_item(b.get("text", "")) or block_looks_like_reference_continuation(b)
-        for b in top_blocks
+        looks_like_reference_item(b.get("text", "")) or block_looks_like_reference_continuation(b) for b in top_blocks
     )
     if force_reference_page:
-        classes = dict(classes)
-        for block_id in reference_block_ids(blocks):
-            classes[block_id] = "reference"
+        classes = {**classes, **{bid: "reference" for bid in reference_block_ids(blocks)}}
     return classes, ("reference" in classes.values()), force_reference_page
 
 
@@ -505,19 +478,14 @@ def _starts_heading_title(text: str, *, allow_period: bool = False) -> bool:
     return bool(title and re.match(r"[A-Z]", title) and (allow_period or not title.endswith(".")))
 
 
-def heuristic_heading_from_block(block):
-    text = short_heading_text(block.get("text", ""))
-    if not text:
-        return None
-    if re.fullmatch(r"(?i)abstract|acknowledg(?:e)?ments?|references|bibliography", text) or re.match(r"(?i)^appendix(?:\s|$)", text):
-        return 1, text
-    match = re.match(r"^(\d+(?:\.\d+)*)(?:\.)?\s+(.+)$", text)
-    if not match:
-        return None
-    title = match.group(2).strip()
-    if not _starts_heading_title(title) or re.match(r"(?i)question:", title):
-        return None
-    return min(4, match.group(1).count(".") + 1), text
+def is_section_heading_text(text: str) -> bool:
+    first = short_heading_text(text)
+    if not first:
+        return False
+    if re.fullmatch(r"(?i)abstract|acknowledg(?:e)?ments?|references|bibliography", first) or re.match(r"(?i)^appendix(?:\s|$)", first):
+        return True
+    match = re.match(r"^\d+(?:\.\d+)*\.?\s+(.+)$", first)
+    return bool(match and _starts_heading_title(match.group(1).strip()) and not re.match(r"(?i)question:", match.group(1).strip()))
 
 
 def standalone_heading_number_text(text: str) -> str:
@@ -525,40 +493,26 @@ def standalone_heading_number_text(text: str) -> str:
     if not STANDALONE_HEADING_NUMBER_RE.fullmatch(candidate):
         return ""
     number = candidate.rstrip(".")
-    parts = [int(part) for part in number.split(".") if part.isdigit()]
-    if not parts or not (0 < parts[0] <= 30) or any(part > 99 for part in parts[1:]):
-        return ""
-    return number
+    parts = [int(p) for p in number.split(".") if p.isdigit()]
+    return number if parts and 0 < parts[0] <= 30 and all(p <= 99 for p in parts[1:]) else ""
 
 
 def has_appendix_heading_title_to_right(block, blocks) -> bool:
-    candidate = normalize_text(block.get("text", "")).split("\n", 1)[0].strip().rstrip(".")
-    if not re.fullmatch(r"[A-Z](?:\.\d+){0,3}", candidate):
-        return False
-    return any(
-        other["id"] != block["id"] and same_heading_line(block, other) and _starts_heading_title(other.get("text", ""))
-        for other in blocks
+    cand = normalize_text(block.get("text", "")).split("\n", 1)[0].strip().rstrip(".")
+    return bool(re.fullmatch(r"[A-Z](?:\.\d+){0,3}", cand)) and any(
+        o["id"] != block["id"] and same_heading_line(block, o) and _starts_heading_title(o.get("text", "")) for o in blocks
     )
 
 
 def has_standalone_heading_number_to_left(block, blocks) -> bool:
-    return any(
-        other["id"] != block["id"]
-        and standalone_heading_number_text(other.get("text", ""))
-        and same_heading_line(other, block)
-        for other in blocks
-    )
+    return any(o["id"] != block["id"] and standalone_heading_number_text(o.get("text", "")) and same_heading_line(o, block) for o in blocks)
 
 
 def is_standalone_heading_pair_member(block, blocks) -> bool:
-    if standalone_heading_number_text(block.get("text", "")) and any(
-        other["id"] != block["id"]
-        and same_heading_line(block, other)
-        and _starts_heading_title(other.get("text", ""), allow_period=True)
-        for other in blocks
-    ):
-        return True
-    return has_standalone_heading_number_to_left(block, blocks)
+    return has_standalone_heading_number_to_left(block, blocks) or bool(
+        standalone_heading_number_text(block.get("text", ""))
+        and any(o["id"] != block["id"] and same_heading_line(block, o) and _starts_heading_title(o.get("text", ""), allow_period=True) for o in blocks)
+    )
 
 
 def standalone_heading_number_pairs(blocks, classes: dict[str, str] | None = None):
@@ -616,42 +570,7 @@ def is_title_block(block) -> bool:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) > 3:
         return False
-    if "\n" in text:
-        return block["yMax"] <= 185 and any(len(line) >= 24 for line in lines)
-    return block["yMin"] < 120 and len(text) <= 140
-
-
-def _book_chapter_title_candidate(block) -> bool:
-    text = normalize_text(block.get("text", ""))
-    if not text or len(text) > 140 or is_page_number(text) or is_reference_heading(text) or is_visual_caption(text):
-        return False
-    if is_formula_like(text) or re.search(r"[@]|https?://|arxiv:", text, flags=re.I) or re.search(r"[.!?][\"')\]）】”’]*\s*$", text):
-        return False
-    if not (1 <= len(latin_words(text)) <= 12):
-        return False
-    return source_requires_chinese_translation(text) or bool(re.fullmatch(r"[A-Z][A-Za-z0-9 ,/&().:'-]{1,139}", text))
-
-
-def book_chapter_heading_ids(blocks) -> tuple[set[str], set[str]]:
-    """Detect book chapter openers split as 'Chapter N' plus a following title."""
-    label_ids: set[str] = set()
-    title_ids: set[str] = set()
-    sorted_blocks = sorted(blocks, key=lambda item: (item["yMin"], item["xMin"]))
-    for idx, block in enumerate(sorted_blocks):
-        if not re.fullmatch(r"(?i)chapter\s+\d{1,3}", normalize_text(block.get("text", ""))):
-            continue
-        candidates = [
-            (other["yMin"] - block["yMax"], abs((other["xMin"] + other["xMax"]) - (block["xMin"] + block["xMax"])), other)
-            for other in sorted_blocks[idx + 1 : idx + 5]
-            if -2.0 <= other["yMin"] - block["yMax"] <= 90.0
-            and abs(other["xMin"] - block["xMin"]) <= 48.0
-            and other["yMax"] - other["yMin"] >= 10.0
-            and _book_chapter_title_candidate(other)
-        ]
-        if candidates:
-            label_ids.add(block["id"])
-            title_ids.add(min(candidates, key=lambda item: item[:2])[2]["id"])
-    return label_ids, title_ids
+    return (block["yMax"] <= 185 and any(len(line) >= 24 for line in lines)) if "\n" in text else (block["yMin"] < 120 and len(text) <= 140)
 
 
 def should_preserve_first_page_metadata_as_image(block) -> bool:
@@ -677,15 +596,14 @@ def is_code_like_line(line: str) -> bool:
     line = line.strip()
     if not line:
         return False
-    if line.startswith("//") or any(marker in re.sub(r"\s+", "", line.lower()) for marker in _PSEUDOCODE_LINE_MARKERS):
-        return True
-    if re.search(r"\b(?:python|numactl|ncu|nsys|pip|conda|torchrun)\b", line) and "--" in line:
-        return True
-    if line.endswith((",", ";", "\\")) and re.search(r"[()<>*_:]", line):
-        return True
-    if any(pattern.search(line) for pattern in _CODE_LINE_PATTERNS):
-        return True
-    return bool(re.fullmatch(r"[A-Za-z_][\w.>\-]*(?:\([^)]*\))?;?", line) and re.search(r"[._:]", line))
+    return bool(
+        line.startswith("//")
+        or any(m in re.sub(r"\s+", "", line.lower()) for m in _PSEUDOCODE_MARKERS)
+        or (re.search(r"\b(?:python|numactl|ncu|nsys|pip|conda|torchrun)\b", line) and "--" in line)
+        or (line.endswith((",", ";", "\\")) and re.search(r"[()<>*_:]", line))
+        or any(p.search(line) for p in _CODE_LINE_PATTERNS)
+        or (re.fullmatch(r"[A-Za-z_][\w.>\-]*(?:\([^)]*\))?;?", line) and re.search(r"[._:]", line))
+    )
 
 
 def is_code_listing_block(text: str) -> bool:
@@ -693,21 +611,17 @@ def is_code_listing_block(text: str) -> bool:
     if len(lines) < 2:
         return False
     code_markers = sum(is_code_like_line(line) for line in lines)
-    if len(lines) >= 5:
-        block_markers = sum(is_code_like_line(line) or any(p.search(line) for p in _BLOCK_ONLY_CODE_PATTERNS) for line in lines)
-    else:
-        block_markers = code_markers
+    block_markers = sum(
+        is_code_like_line(line) or any(p.search(line) for p in _BLOCK_ONLY_CODE_PATTERNS) for line in lines
+    ) if len(lines) >= 5 else code_markers
     prose_like = sum(
-        (len(re.findall(r"[A-Za-z][A-Za-z-]{2,}", line)) >= 5
-         and any(w.lower() in ENGLISH_FUNCTION_WORDS for w in re.findall(r"[A-Za-z]+", line)))
+        (len(latin_words(line)) >= 5 and any(w.lower() in ENGLISH_FUNCTION_WORDS for w in re.findall(r"[A-Za-z]+", line)))
         or bool(re.match(r"(?i)^\s*(?:proof|theorem|lemma|corollary|for our|informally)\b", line))
         for line in lines
     )
     if prose_like >= max(2, len(lines) // 3) and block_markers < max(3, len(lines) * 0.55):
         return False
-    return code_markers >= max(2, math.ceil(len(lines) * 0.35)) or (
-        len(lines) >= 5 and block_markers >= max(3, math.ceil(len(lines) * 0.50))
-    )
+    return code_markers >= max(2, math.ceil(len(lines) * 0.35)) or (len(lines) >= 5 and block_markers >= max(3, math.ceil(len(lines) * 0.50)))
 
 
 def is_code_row_text(text: str) -> bool:
@@ -716,10 +630,7 @@ def is_code_row_text(text: str) -> bool:
         return False
     if all(re.match(r"^(?:[A-Za-z_][\w.:>\-]*\s*)?=\s*[^=].*;?$", line) or is_code_like_line(line) for line in lines):
         return True
-    compact = re.sub(r"\s+", "", " ".join(lines).lower())
-    return any(marker in compact for marker in _PSEUDOCODE_ROW_MARKERS) or bool(
-        re.match(r"(?i)^(?:(?:if|then|else|while|return|end)\b|for\b.+\bdo\b)", lines[0])
-    )
+    return any(m in re.sub(r"\s+", "", " ".join(lines).lower()) for m in _PSEUDOCODE_MARKERS)
 
 
 def is_code_line_number_block(text: str) -> bool:
@@ -807,9 +718,8 @@ def translation_appears_untranslated(source_text: str, translated_text: str) -> 
 
 def classify_blocks(blocks, visual_regions) -> dict[str, str]:
     classes = {}
-    visual_ids = {source_id for region in visual_regions for source_id in region["source_ids"]}
+    visual_ids = {sid for region in visual_regions for sid in region["source_ids"]}
     references = reference_block_ids(blocks)
-    chapter_label_ids, chapter_title_ids = book_chapter_heading_ids(blocks)
     for block in sorted(blocks, key=lambda item: (item["yMin"], item["xMin"])):
         text = normalize_text(block.get("text", ""))
         if not text:
@@ -823,14 +733,8 @@ def classify_blocks(blocks, visual_regions) -> dict[str, str]:
             classes[bid] = "header_footer"
         elif bid in references:
             classes[bid] = "reference"
-        elif bid in chapter_label_ids:
-            classes[bid] = "heading"
-        elif bid in chapter_title_ids:
-            classes[bid] = "title"
         elif bid in visual_ids:
             classes[bid] = "formula_region" if is_formula_or_code_block(text) else "figure_region"
-        elif is_reference_heading(text) or starts_reference_item(text):
-            classes[bid] = "reference"
         elif is_formula_like(text):
             classes[bid] = "formula_region"
         elif is_heading_text(text):

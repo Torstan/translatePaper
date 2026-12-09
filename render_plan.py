@@ -1,7 +1,6 @@
 import json
 import math
 import sys
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -53,9 +52,8 @@ class RenderItem:
     fallback_reason: str = ""
     component_id: str = ""
     component_kind: str = ""
-    layout_role: Literal["normal", "body_flow", "callout", "mixed_visual_body",
-                         "embedded_heading", "journal_footer"] = "normal"
-    font_policy: Literal["document", "source_adapted", "compact_body_flow", "dense_visual_row"] = "document"
+    layout_role: Literal["normal", "body_flow", "mixed_visual_body", "journal_footer"] = "normal"
+    font_policy: Literal["document", "source_adapted", "compact_body_flow"] = "document"
     source_image_xref: int | None = None
     text_spans: list[TextSpan] = field(default_factory=list)
 
@@ -162,14 +160,6 @@ def coverage_entry_to_json(entry: CoverageEntry) -> dict:
     }
 
 
-def _stable_json_value(value):
-    if isinstance(value, Mapping):
-        return {str(k): _stable_json_value(value[k]) for k in sorted(value, key=str)}
-    if isinstance(value, (list, tuple)):
-        return [_stable_json_value(item) for item in value]
-    return value
-
-
 def render_plan_to_json(plan: PageRenderPlan, validation_results: dict | list | None = None) -> dict:
     return {
         "page_num": int(plan.page_num),
@@ -181,7 +171,7 @@ def render_plan_to_json(plan: PageRenderPlan, validation_results: dict | list | 
         "ownership_ledger": ownership.ownership_ledger_to_json(plan.page_num, plan.components),
         "ownership_validation": ownership.ownership_validation_to_json(plan.ownership_validation),
         "protected_regions": [{"bbox": bbox_to_json(box)} for box in plan.protected_boxes],
-        "validation_results": _stable_json_value(validation_results) if validation_results is not None else [],
+        "validation_results": [] if validation_results is None else validation_results,
     }
 
 
@@ -207,6 +197,9 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
     def nums(val, length):
         return isinstance(val, list) and len(val) == length and all(type(v) in (int, float) and math.isfinite(v) for v in val)
 
+    def strs(val):
+        return isinstance(val, list) and all(isinstance(v, str) for v in val)
+
     def parse_box(val, field_name):
         req(nums(val, 4) and val[0] <= val[2] and val[1] <= val[3], field_name)
         return tuple(val)
@@ -220,12 +213,10 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
         f = f"render_items[{idx}]"
         req(isinstance(item, dict), f)
         req(item.get("kind") in (TEXT_RENDER_KINDS | {"original_image_clip"}), f + ".kind")
-        req(isinstance(item.get("source_ids"), list) and all(isinstance(v, str) for v in item["source_ids"]), f + ".source_ids")
+        req(strs(item.get("source_ids")), f + ".source_ids")
         bbox = parse_box(item.get("bbox"), f + ".bbox")
-        if item["kind"] != "original_image_clip":
-            req(isinstance(item.get("text"), str), f + ".text")
-        for name in ("text", "style_name", "fallback_reason", "component_id", "component_kind", "layout_role", "font_policy"):
-            req(isinstance(item.get(name, ""), str), f + "." + name)
+        req(item["kind"] == "original_image_clip" or isinstance(item.get("text"), str), f + ".text")
+        req(all(isinstance(item.get(n, ""), str) for n in ("text", "style_name", "fallback_reason", "component_id", "component_kind", "layout_role", "font_policy")), f + ".str")
         raw_spans = item.get("text_spans", [])
         req(isinstance(raw_spans, list), f + ".text_spans")
         spans = []
@@ -234,15 +225,12 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
                 and type(s.get("start")) is int and type(s.get("end")) is int and 0 <= s["start"] < s["end"]
                 and isinstance(s.get("component_id", ""), str), f + ".text_spans")
             spans.append(TextSpan(**s))
-        size = item.get("font_size")
+        size, xref, color = item.get("font_size"), item.get("source_image_xref"), item.get("color", [0, 0, 0])
         req(size is None or (type(size) in (int, float) and math.isfinite(size) and size > 0), f + ".font_size")
-        xref = item.get("source_image_xref")
         req(xref is None or (type(xref) is int and xref >= 0 and item["kind"] == "original_image_clip"), f + ".source_image_xref")
-        color = item.get("color", [0, 0, 0])
         req(nums(color, 3), f + ".color")
         fields = {k: item[k] for k in RenderItem.__dataclass_fields__ if k in item}
-        fields.update(bbox=bbox, color=tuple(color), text_spans=spans)
-        items.append(RenderItem(**fields))
+        items.append(RenderItem(**{**fields, "bbox": bbox, "color": tuple(color), "text_spans": spans}))
 
     for name in ("coverage_ledger", "protected_regions", "components"):
         recs = plan.get(name, [])
@@ -253,47 +241,45 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
     coverage: list[CoverageSource] = []
     for entry in plan.get("coverage_ledger", []):
         for name in ("block_id", "classification", "render_kind"):
-            req(isinstance(entry.get(name), str) and bool(entry[name]), "coverage_ledger." + name)
+            req(isinstance(entry.get(name), str) and bool(entry[name]), f"coverage_ledger.{name}")
         req(type(entry.get("rendered")) is bool, "coverage_ledger.rendered")
         for name in ("component_id", "component_kind"):
-            req(isinstance(entry.get(name, ""), str), "coverage_ledger." + name)
+            req(isinstance(entry.get(name, ""), str), f"coverage_ledger.{name}")
         if entry["rendered"] and entry["render_kind"] != "skip_explicitly":
             req(any(i.kind == entry["render_kind"] and entry["block_id"] in i.source_ids for i in items),
                 "coverage_ledger has rendered entry without matching render item")
-        obligation = CoverageSource(entry["block_id"], entry["classification"], entry["render_kind"] == "skip_explicitly",
-                                    entry.get("component_id", ""), entry.get("component_kind", ""))
-        if obligation not in coverage:
-            coverage.append(obligation)
+        ob = CoverageSource(entry["block_id"], entry["classification"], entry["render_kind"] == "skip_explicitly",
+                            entry.get("component_id", ""), entry.get("component_kind", ""))
+        if ob not in coverage:
+            coverage.append(ob)
 
     components = []
     for c in plan.get("components", []):
         req(isinstance(c.get("component_id"), str), "components.component_id")
         req(c.get("component_kind") in ownership.COMPONENT_KINDS, "components.component_kind")
-        req(isinstance(c.get("source_ids"), list) and all(isinstance(v, str) for v in c["source_ids"]), "components.source_ids")
+        req(strs(c.get("source_ids")), "components.source_ids")
+        req(strs(c.get("reason_codes", [])), "components.reason_codes")
         sbox = parse_box(c.get("source_bbox"), "components.source_bbox")
         cbox = parse_box(c["clip_bbox"], "components.clip_bbox") if c.get("clip_bbox") is not None else None
-        req(isinstance(c.get("reason_codes", []), list) and all(isinstance(v, str) for v in c.get("reason_codes", [])), "components.reason_codes")
         components.append(ownership.PageComponent(
             c["component_id"], c["component_kind"], list(c["source_ids"]), sbox, cbox,
             c.get("confidence", ownership.CONFIDENCE_CONSERVATIVE), list(c.get("reason_codes", [])), c.get("parent_component_id", ""),
         ))
 
-    if plan.get("page_size") is not None:
-        req(nums(plan["page_size"], 2) and min(plan["page_size"]) > 0, "page_size")
-    if plan.get("output_page_num") is not None:
-        req(type(plan["output_page_num"]) is int and plan["output_page_num"] > 0, "output_page_num")
+    req(plan.get("page_size") is None or (nums(plan["page_size"], 2) and min(plan["page_size"]) > 0), "page_size")
+    req(plan.get("output_page_num") is None or (type(plan["output_page_num"]) is int and plan["output_page_num"] > 0), "output_page_num")
 
     validation = plan.get("ownership_validation", {})
     req(isinstance(validation, dict) and isinstance(validation.get("issues", []), list), "ownership_validation")
     own_issues = []
     for issue in validation.get("issues", []):
-        req(isinstance(issue, dict) and issue.get("severity") in {"error", "warning"}, "ownership issue severity")
-        req(isinstance(issue.get("issue_code"), str) and isinstance(issue.get("message"), str), "ownership issue identity")
-        req(isinstance(issue.get("bboxes", []), list), "ownership issue bboxes")
-        bboxes = [parse_box(v, "ownership issue bbox") for v in issue.get("bboxes", [])]
+        req(isinstance(issue, dict) and issue.get("severity") in {"error", "warning"}
+            and isinstance(issue.get("issue_code"), str) and isinstance(issue.get("message"), str)
+            and isinstance(issue.get("bboxes", []), list), "ownership_validation.issues")
         own_issues.append(ownership.OwnershipIssue(
             issue["issue_code"], issue["severity"], issue.get("page_num", plan["page_num"]), issue["message"],
-            list(issue.get("source_ids", [])), list(issue.get("component_ids", [])), bboxes,
+            list(issue.get("source_ids", [])), list(issue.get("component_ids", [])),
+            [parse_box(v, "ownership issue bbox") for v in issue.get("bboxes", [])],
         ))
     return PageRenderPlan(
         page_num=plan["page_num"], items=items, coverage=coverage, components=components,
@@ -306,26 +292,21 @@ def render_plan_from_json(plan: dict, *, source: str = "<memory>") -> PageRender
 def render_plan_artifact_path(job_paths, page_num: int) -> Path | None:
     if not job_paths:
         return None
-    if job_paths.get("plans_dir"):
-        return Path(job_paths["plans_dir"]) / f"page-{page_num:03d}.render-plan.json"
-    if job_paths.get("job_dir"):
-        return Path(job_paths["job_dir"]) / "plans" / f"page-{page_num:03d}.render-plan.json"
-    return None
+    base = Path(job_paths["plans_dir"]) if job_paths.get("plans_dir") else (Path(job_paths["job_dir"]) / "plans" if job_paths.get("job_dir") else None)
+    return None if base is None else base / f"page-{page_num:03d}.render-plan.json"
 
 
-def write_render_plan_artifact(plan: PageRenderPlan, validation_results: dict, job_paths) -> Path | None:
+def write_render_plan_artifact(plan: PageRenderPlan, validation_results: dict, job_paths, *, ignore_errors: bool = False) -> Path | None:
     path = render_plan_artifact_path(job_paths, plan.page_num)
     if path is None:
         return None
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_plan_json_dumps(plan, validation_results=validation_results), encoding="utf-8")
-    return path
-
-
-def try_write_render_plan_artifact(plan: PageRenderPlan, validation_results: dict, job_paths) -> Path | None:
     try:
-        return write_render_plan_artifact(plan, validation_results, job_paths)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(render_plan_json_dumps(plan, validation_results=validation_results), encoding="utf-8")
+        return path
     except Exception as exc:  # noqa: BLE001
+        if not ignore_errors:
+            raise
         print(f"warning: failed to write render plan artifact for page {plan.page_num}: {exc}", file=sys.stderr)
         return None
 

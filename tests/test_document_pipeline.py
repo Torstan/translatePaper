@@ -174,7 +174,6 @@ class DocumentExecutionTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 1, "", "sentence repair failed")
 
             with patch.object(pipeline, "TMP_ROOT", root / "work"), \
-                 patch.object(pipeline, "get_pdf_page_size", return_value=(623, 801)), \
                  patch("subprocess.run", side_effect=run):
                 with self.assertRaisesRegex(RuntimeError, "boundary-sentence-repair"):
                     pipeline.translate_document(source, output, pipeline.DocumentOptions(model="test", retries=1))
@@ -193,13 +192,16 @@ class DocumentExecutionTests(unittest.TestCase):
 
             def load(*args, **kwargs):
                 present_during_load.append(cached.exists())
-                return []
+                return [], {}
 
+            source = root / "paper.pdf"
+            with pipeline.load_fitz().open() as doc:
+                doc.new_page(width=300, height=400)
+                doc.save(source)
             with patch.object(pipeline, "TMP_ROOT", root), \
-                 patch.object(pipeline, "get_pdf_page_size", return_value=(300, 400)), \
-                 patch.object(pipeline, "load_or_build_source_pages", side_effect=load):
+                 patch.object(pipeline, "_load_document_source", side_effect=load):
                 with self.assertRaisesRegex(RuntimeError, "no pages selected"):
-                    pipeline.translate_document(root / "paper.pdf", root / "out.pdf",
+                    pipeline.translate_document(source, root / "out.pdf",
                                                 pipeline.DocumentOptions(refresh_source=True))
             self.assertEqual(present_during_load, [False])
             backups = list(job.glob("source_pages.source-backup-*.json"))
@@ -224,12 +226,15 @@ class DocumentExecutionTests(unittest.TestCase):
     def test_empty_page_selection_fails_before_translation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            source = root / "source.pdf"
+            with pipeline.load_fitz().open() as doc:
+                doc.new_page(width=300, height=400)
+                doc.save(source)
             with patch.object(pipeline, "TMP_ROOT", root), \
-                 patch.object(pipeline, "get_pdf_page_size", return_value=(300, 400)), \
-                 patch.object(pipeline, "load_or_build_source_pages", return_value=[[]]), \
+                 patch.object(pipeline, "_load_document_source", return_value=([[]], {})), \
                  patch("subprocess.run", side_effect=AssertionError("empty selection must not invoke a model")):
                 with self.assertRaisesRegex(RuntimeError, "no pages selected"):
-                    pipeline.translate_document(root / "source.pdf", root / "out.pdf",
+                    pipeline.translate_document(source, root / "out.pdf",
                                                 pipeline.DocumentOptions(page_start=2))
             self.assertFalse((root / "out.pdf").exists())
 
@@ -238,7 +243,7 @@ class DocumentExecutionTests(unittest.TestCase):
             root = Path(tmp)
             output = root / "out.pdf"
             output.write_bytes(b"previous output")
-            with patch.object(pipeline, "get_pdf_page_size", side_effect=AssertionError("source should not be opened")):
+            with patch.object(pipeline, "load_fitz", side_effect=AssertionError("source should not be opened")):
                 result = pipeline.translate_document(root / "missing.pdf", output,
                                                      pipeline.DocumentOptions(overwrite=False))
             self.assertEqual(result["status"], "skipped")
@@ -293,7 +298,6 @@ class DocumentExecutionTests(unittest.TestCase):
                     argv = ["translate_pdf_parallel.py", "--source-dir", str(root), "--target-dir", str(output.parent)]
                 with patch.object(sys, "argv", argv + common), \
                      patch.object(pipeline, "TMP_ROOT", work), \
-                     patch.object(pipeline, "get_pdf_page_size", return_value=(400, 500)), \
                      patch("subprocess.run", side_effect=run):
                     (serial.main if entry == "serial" else parallel.main)()
 

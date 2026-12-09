@@ -107,3 +107,7 @@ def subtract_bbox(rect, exclusion) -> list[tuple[float, float, float, float]]:
     return [box for box in ((x0, y0, x1, iy0), (x0, iy1, x1, y1),
                            (x0, iy0, ix0, iy1), (ix1, iy0, x1, iy1))
             if box[2] > box[0] and box[3] > box[1]]
+
+
+def dedupe_boxes(boxes, *, ndigits: int = 3) -> list[tuple[float, float, float, float]]:
+    return list({tuple(round(float(v), ndigits) for v in box): tuple(float(v) for v in box) for box in boxes}.values())
