@@ -6,18 +6,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import translation_batch
 import pipeline
-import translate_pdf_via_codex as serial
-import translate_pdf_parallel as parallel
+import translate_pdf_parallel as cli
+import translation_batch
 
 
 class SharedBatchExecutionTests(unittest.TestCase):
     def test_cached_translation_requires_the_same_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            job = {"job_dir": root, "schema_path": root / "schema.json",
-                   "translations_path": root / "translations.json"}
+            job = {"job_dir": root, "schema_path": root / "schema.json", "translations_path": root / "translations.json"}
             requests = []
 
             def run(cmd, **kwargs):
@@ -30,8 +28,7 @@ class SharedBatchExecutionTests(unittest.TestCase):
                 original = [translation_batch.TranslationBatch("batch-01", [{"id": "a", "text": "First."}])]
                 changed = [translation_batch.TranslationBatch("batch-01", [{"id": "a", "text": "Changed."}])]
                 self.assertEqual(translation_batch.run_batches(original, job, model="model-a"), {"a": "译文1"})
-                self.assertEqual(translation_batch.run_batches(original, job, model="model-a", workers=3),
-                                 {"a": "译文1"})
+                self.assertEqual(translation_batch.run_batches(original, job, model="model-a", workers=3), {"a": "译文1"})
                 self.assertEqual(translation_batch.run_batches(changed, job, model="model-a"), {"a": "译文2"})
                 self.assertEqual(translation_batch.run_batches(changed, job, model="model-b"), {"a": "译文3"})
             self.assertEqual(len(requests), 3)
@@ -43,8 +40,7 @@ class SharedBatchExecutionTests(unittest.TestCase):
                 cache = root / "translations.json"
                 cache.write_text(json.dumps({"a": "缓存译文", "unselected": "其他页"}))
                 batches = [
-                    translation_batch.TranslationBatch("batch-01", [
-                        {"id": "a", "text": "First."}, {"id": "b", "text": "Second."}]),
+                    translation_batch.TranslationBatch("batch-01", [{"id": "a", "text": "First."}, {"id": "b", "text": "Second."}]),
                     translation_batch.TranslationBatch("batch-02", [{"id": "c", "text": "Third."}]),
                 ]
                 requests = []
@@ -53,20 +49,15 @@ class SharedBatchExecutionTests(unittest.TestCase):
                     items = json.loads(kwargs["input"].split("待翻译条目如下：", 1)[1])["items"]
                     output = Path(cmd[cmd.index("-o") + 1])
                     requests.append((output.name, [item["id"] for item in items]))
-                    output.write_text(json.dumps({"items": [
-                        {"id": item["id"], "translation": "新译文"} for item in items
-                    ]}))
+                    output.write_text(json.dumps({"items": [{"id": item["id"], "translation": "新译文"} for item in items]}))
                     return subprocess.CompletedProcess(cmd, 0, "", "")
 
                 with patch("subprocess.run", side_effect=run):
                     result = translation_batch.run_batches(
-                        batches, {"job_dir": root, "schema_path": root / "schema.json",
-                                  "translations_path": cache},
+                        batches, {"job_dir": root, "schema_path": root / "schema.json", "translations_path": cache},
                         model="test", workers=workers,
                     )
-                self.assertEqual(sorted(requests), [
-                    ("batch-01.out.json", ["a", "b"]), ("batch-02.out.json", ["c"]),
-                ])
+                self.assertEqual(sorted(requests), [("batch-01.out.json", ["a", "b"]), ("batch-02.out.json", ["c"])])
                 self.assertEqual(result, {"a": "新译文", "b": "新译文", "c": "新译文"})
                 self.assertEqual(json.loads(cache.read_text()), result)
 
@@ -74,9 +65,7 @@ class SharedBatchExecutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cache = root / "translations.json"
-            batches = [translation_batch.TranslationBatch(f"batch-{index:02d}", [
-                {"id": block_id, "text": "Body."}
-            ]) for index, block_id in enumerate(("a", "b"), 1)]
+            batches = [translation_batch.TranslationBatch(f"batch-{i:02d}", [{"id": bid, "text": "Body."}]) for i, bid in enumerate(("a", "b"), 1)]
 
             def run(cmd, **kwargs):
                 output = Path(cmd[cmd.index("-o") + 1])
@@ -88,8 +77,7 @@ class SharedBatchExecutionTests(unittest.TestCase):
             with patch("subprocess.run", side_effect=run):
                 with self.assertRaisesRegex(RuntimeError, "batch-02"):
                     translation_batch.run_batches(
-                        batches, {"job_dir": root, "schema_path": root / "schema.json",
-                                  "translations_path": cache},
+                        batches, {"job_dir": root, "schema_path": root / "schema.json", "translations_path": cache},
                         model="test", workers=1, retries=1,
                     )
             self.assertEqual(json.loads(cache.read_text()), {"a": "完成"})
@@ -121,65 +109,16 @@ class DocumentExecutionTests(unittest.TestCase):
                 job = pipeline.build_job_paths(source, "paper")
             job["job_dir"].mkdir(parents=True)
             job["source_pages_path"].write_text('[[{"id": "stale", "text": "old"}]]')
-            fresh = [[{"id": "fresh", "page": 1, "block_index": 1,
-                      "text": "Fresh source paragraph.", "xMin": 10, "yMin": 20,
-                      "xMax": 100, "yMax": 40}]]
-            with (
-                patch.object(pipeline, "ensure_assets") as assets,
-                patch.object(pipeline, "parse_bbox", return_value=fresh),
-            ):
-                first, _ = pipeline._load_document_source(source, 200, job)
+            fresh = ([[{"id": "fresh", "page": 1, "block_index": 1, "text": "Fresh source paragraph.", "xMin": 10, "yMin": 20, "xMax": 100, "yMax": 40}]], {})
+            with patch.object(pipeline, "extract_pdf_source", return_value=fresh) as extract:
+                first, _ = pipeline._load_document_source(source, job)
                 self.assertEqual(first[0][0]["id"], "fresh")
-                self.assertEqual(assets.call_count, 1)
-                pipeline._load_document_source(source, 200, job)
-                self.assertEqual(assets.call_count, 1)
+                self.assertEqual(extract.call_count, 1)
+                pipeline._load_document_source(source, job)
+                self.assertEqual(extract.call_count, 1)
                 source.write_bytes(b"changed PDF bytes")
-                pipeline._load_document_source(source, 200, job)
-                self.assertEqual(assets.call_count, 2)
-
-    def test_failed_sentence_repair_preserves_output_and_completed_translation_cache(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "paper.pdf"
-            with pipeline.load_fitz().open() as source_doc:
-                source_doc.new_page(width=623, height=801)
-                source_doc.new_page(width=623, height=801)
-                source_doc.save(source)
-            output = root / "output.pdf"
-            output.write_bytes(b"previous PDF")
-            job = root / "work/jobs/paper"
-            job.mkdir(parents=True)
-            pages = [[{
-                "id": f"p{page:03d}b0001", "page": page, "block_index": 1,
-                "text": text, "xMin": 130, "yMin": y, "xMax": 486, "yMax": y + 40,
-            }] for page, text, y in [
-                (1, "The history appears sequential to each process, and", 590),
-                (2, "of operations. Equivalently, each operation appears instantaneously.", 50),
-            ]]
-            (job / "source_pages.json").write_text(json.dumps(pages))
-            (job / "source_cache_key.txt").write_text(
-                pipeline.source_cache_key(source, 200, 1, 0)
-            )
-            raw = {"p001b0001": "未完成，并且", "p002b0001": "的操作。后续句子。"}
-
-            def run(cmd, **kwargs):
-                self.assertEqual(cmd[:2], ["codex", "exec"])
-                out = Path(cmd[cmd.index("-o") + 1])
-                if out.name.startswith("page-"):
-                    items = json.loads(kwargs["input"].split("待翻译条目如下：", 1)[1])["items"]
-                    out.write_text(json.dumps({"items": [
-                        {"id": item["id"], "translation": raw[item["id"]]} for item in items
-                    ]}))
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                return subprocess.CompletedProcess(cmd, 1, "", "sentence repair failed")
-
-            with patch.object(pipeline, "TMP_ROOT", root / "work"), \
-                 patch("subprocess.run", side_effect=run):
-                with self.assertRaisesRegex(RuntimeError, "boundary-sentence-repair"):
-                    pipeline.translate_document(source, output, pipeline.DocumentOptions(model="test", retries=1))
-            self.assertEqual(output.read_bytes(), b"previous PDF")
-            self.assertEqual(json.loads((job / "translations.json").read_text()), raw)
-            self.assertEqual(list((job / "plans").glob("*.json")), [])
+                pipeline._load_document_source(source, job)
+                self.assertEqual(extract.call_count, 2)
 
     def test_refresh_source_keeps_backup_even_when_rebuild_selects_no_pages(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,11 +137,9 @@ class DocumentExecutionTests(unittest.TestCase):
             with pipeline.load_fitz().open() as doc:
                 doc.new_page(width=300, height=400)
                 doc.save(source)
-            with patch.object(pipeline, "TMP_ROOT", root), \
-                 patch.object(pipeline, "_load_document_source", side_effect=load):
+            with patch.object(pipeline, "TMP_ROOT", root), patch.object(pipeline, "_load_document_source", side_effect=load):
                 with self.assertRaisesRegex(RuntimeError, "no pages selected"):
-                    pipeline.translate_document(source, root / "out.pdf",
-                                                pipeline.DocumentOptions(refresh_source=True))
+                    pipeline.translate_document(source, root / "out.pdf", pipeline.DocumentOptions(refresh_source=True))
             self.assertEqual(present_during_load, [False])
             backups = list(job.glob("source_pages.source-backup-*.json"))
             self.assertEqual(len(backups), 1)
@@ -210,18 +147,12 @@ class DocumentExecutionTests(unittest.TestCase):
 
     def test_batching_preserves_empty_page_numbers_and_character_boundaries(self):
         text = "This complete body paragraph explains the experimental results in detail."
-
-        def block(block_id, page, y):
-            return {"id": block_id, "page": page, "text": text,
-                    "xMin": 40, "yMin": y, "xMax": 350, "yMax": y + 40}
-
-        selected = [(1, [block("a", 1, 100)]), (3, []),
-                    (5, [block("b", 5, 100), block("c", 5, 200)])]
-        expected = [("page-001-chunk-01", ["a"]), ("page-005-chunk-01", ["b", "c"])]
+        block = lambda bid, p, y: {"id": bid, "page": p, "text": text, "xMin": 40, "yMin": y, "xMax": 350, "yMax": y + 40}
+        selected = [(1, [block("a", 1, 100)]), (3, []), (5, [block("b", 5, 100), block("c", 5, 200)])]
         batches = pipeline.build_translation_batches(selected, len(text) * 2)
-        self.assertEqual([(batch.prefix, [item["id"] for item in batch.items]) for batch in batches], expected)
+        self.assertEqual([(b.prefix, [i["id"] for i in b.items]) for b in batches], [("page-001-chunk-01", ["a"]), ("page-005-chunk-01", ["b", "c"])])
         oversized = pipeline.build_translation_batches(selected, len(text) - 1)
-        self.assertEqual([[item["id"] for item in batch.items] for batch in oversized], [["a"], ["b"], ["c"]])
+        self.assertEqual([[i["id"] for i in b.items] for b in oversized], [["a"], ["b"], ["c"]])
 
     def test_empty_page_selection_fails_before_translation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -234,8 +165,7 @@ class DocumentExecutionTests(unittest.TestCase):
                  patch.object(pipeline, "_load_document_source", return_value=([[]], {})), \
                  patch("subprocess.run", side_effect=AssertionError("empty selection must not invoke a model")):
                 with self.assertRaisesRegex(RuntimeError, "no pages selected"):
-                    pipeline.translate_document(source, root / "out.pdf",
-                                                pipeline.DocumentOptions(page_start=2))
+                    pipeline.translate_document(source, root / "out.pdf", pipeline.DocumentOptions(page_start=2))
             self.assertFalse((root / "out.pdf").exists())
 
     def test_existing_output_skips_source_and_preserves_pdf(self):
@@ -244,14 +174,13 @@ class DocumentExecutionTests(unittest.TestCase):
             output = root / "out.pdf"
             output.write_bytes(b"previous output")
             with patch.object(pipeline, "load_fitz", side_effect=AssertionError("source should not be opened")):
-                result = pipeline.translate_document(root / "missing.pdf", output,
-                                                     pipeline.DocumentOptions(overwrite=False))
+                result = pipeline.translate_document(root / "missing.pdf", output, pipeline.DocumentOptions(overwrite=False))
             self.assertEqual(result["status"], "skipped")
             self.assertEqual(output.read_bytes(), b"previous output")
 
-    def test_both_clis_share_batching_and_preserve_qa_defaults_and_selected_pages(self):
-        for entry in ("serial", "parallel"):
-            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+    def test_unified_cli_supports_single_pdf_and_directory_modes(self):
+        for mode in ("single", "directory"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 source = root / "paper.pdf"
                 fitz = pipeline.load_fitz()
@@ -262,58 +191,40 @@ class DocumentExecutionTests(unittest.TestCase):
                 work = root / "work"
                 job = work / "jobs/paper"
                 job.mkdir(parents=True)
-                pages = [[{
-                    "id": f"p{page:03d}b0001", "page": page, "block_index": 1,
-                    "text": "This complete body paragraph explains the experimental results in detail.",
-                    "xMin": 40, "yMin": 100, "xMax": 350, "yMax": 160,
-                }] for page in (1, 2, 3)]
-                (job / "source_pages.json").write_text(json.dumps(pages))
-                (job / "source_cache_key.txt").write_text(
-                    pipeline.source_cache_key(source, 200, 2, 3)
-                )
-                requested_ids, backtranslation_ids = [], []
+                pages = [[{"id": f"p{page:03d}b0001", "page": page, "block_index": 1,
+                           "text": "This complete body paragraph explains the experimental results in detail.",
+                           "xMin": 40, "yMin": 100, "xMax": 350, "yMax": 160}] for page in (1, 2, 3)]
+                (job / "source_pages.json").write_text(json.dumps({"pages": pages, "lines": {}}))
+                (job / "source_cache_key.txt").write_text(pipeline.source_cache_key(source, 2, 3))
+                requested_ids = []
 
                 def run(cmd, **kwargs):
-                    self.assertEqual(cmd[:2], ["codex", "exec"])
-                    prompt = kwargs["input"]
-                    if "Items:\n" in prompt:
-                        items = json.loads(prompt.split("Items:\n", 1)[1])["items"]
-                        backtranslation_ids.extend(item["id"] for item in items)
-                        response = {"items": [{"id": item["id"], "back_translation": pages[0][0]["text"]}
-                                              for item in items]}
-                    else:
-                        items = json.loads(prompt.split("待翻译条目如下：", 1)[1])["items"]
-                        requested_ids.append([item["id"] for item in items])
-                        response = {"items": [{"id": item["id"], "translation": "这段完整正文详细解释了实验结果。"}
-                                              for item in items]}
-                    Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(response))
+                    items = json.loads(kwargs["input"].split("待翻译条目如下：", 1)[1])["items"]
+                    requested_ids.append([item["id"] for item in items])
+                    Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({"items": [
+                        {"id": item["id"], "translation": "这段完整正文详细解释了实验结果。"} for item in items
+                    ]}))
                     return subprocess.CompletedProcess(cmd, 0, "", "")
 
                 common = ["--work-dir", str(work), "--page-start", "2", "--page-end", "3", "--model", "test"]
-                if entry == "serial":
+                if mode == "single":
                     output = root / "single.pdf"
-                    argv = ["translate_pdf_via_codex.py", "--pdf", str(source), "--pdf-output", str(output)]
+                    argv = ["translate_pdf_parallel.py", "--pdf", str(source), "--pdf-output", str(output)]
                 else:
                     output = root / "output/paper-Chinese.pdf"
                     argv = ["translate_pdf_parallel.py", "--source-dir", str(root), "--target-dir", str(output.parent)]
-                with patch.object(sys, "argv", argv + common), \
-                     patch.object(pipeline, "TMP_ROOT", work), \
-                     patch("subprocess.run", side_effect=run):
-                    (serial.main if entry == "serial" else parallel.main)()
+                with patch.object(sys, "argv", argv + common), patch("subprocess.run", side_effect=run):
+                    cli.main()
 
                 self.assertEqual(sorted(requested_ids), [["p002b0001"], ["p003b0001"]])
-                self.assertEqual(sorted(backtranslation_ids), [] if entry == "serial" else ["p002b0001", "p003b0001"])
                 with fitz.open(output) as pdf:
                     self.assertEqual(len(pdf), 2)
                 plans = [json.loads(path.read_text()) for path in sorted((job / "plans").glob("*.json"))]
                 self.assertEqual([plan["page_num"] for plan in plans], [2, 3])
                 self.assertEqual([plan["output_page_num"] for plan in plans], [1, 2])
-                if entry == "parallel":
-                    result = json.loads((work / "parallel_translation_summary.json").read_text())[0]
-                    self.assertEqual(result["qa"]["checked_blocks"], 2)
-                    self.assertEqual(result["qa"]["checked_pages"], [2, 3])
-                else:
-                    self.assertFalse((job / "backtranslate_report.json").exists())
+                if mode == "directory":
+                    summary = json.loads((work / "parallel_translation_summary.json").read_text())
+                    self.assertEqual(summary[0]["status"], "translated")
 
 
 if __name__ == "__main__":

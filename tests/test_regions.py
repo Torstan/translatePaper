@@ -2,10 +2,9 @@ import json
 from pathlib import Path
 import unittest
 
-import classify
-import geometry
 import pipeline as pdf
 import regions
+import render_plan
 
 
 def block(block_id, page, text, x0=100, y0=100, x1=400, y1=120, preserve_image=False):
@@ -18,11 +17,10 @@ def block(block_id, page, text, x0=100, y0=100, x1=400, y1=120, preserve_image=F
 
 class GeometryAndRegionTests(unittest.TestCase):
     def test_intersection_requires_positive_area(self):
-        self.assertEqual(geometry.bbox_intersection((0, 0, 10, 10), (5, 4, 12, 8)), (5, 4, 10, 8))
-        self.assertEqual(geometry.bbox_overlap_area((0, 0, 10, 10), (5, 4, 12, 8)), 20)
+        self.assertEqual(render_plan.bbox_intersection((0, 0, 10, 10), (5, 4, 12, 8)), (5, 4, 10, 8))
+        self.assertEqual(render_plan.bbox_overlap_area((0, 0, 10, 10), (5, 4, 12, 8)), 20)
         for other in ((10, 2, 12, 8), (11, 2, 12, 8), (4, 4, 2, 2)):
-            self.assertIsNone(geometry.bbox_intersection((0, 0, 10, 10), other))
-            self.assertFalse(geometry.bbox_intersects((0, 0, 10, 10), other))
+            self.assertIsNone(render_plan.bbox_intersection((0, 0, 10, 10), other))
 
     def test_cap_visual_bbox_bounds_vertical_and_side_intrusion(self):
         vert_blocks = [
@@ -33,7 +31,7 @@ class GeometryAndRegionTests(unittest.TestCase):
         capped = regions.cap_visual_bbox((112.0, 126.0, 230.0, 148.0), (104.0, 92.0, 238.0, 166.0),
                                          vert_blocks, {"p401b0001": "body", "p401b0002": "formula_region", "p401b0003": "body"}, {"p401b0002"}, (600.0, 800.0))
         self.assertGreaterEqual(capped[1], 118.0)
-        self.assertLessEqual(capped[3], 152.0 - regions.TEXT_PROTECTED_GAP_PT)
+        self.assertLessEqual(capped[3], 152.0 - render_plan.TEXT_PROTECTED_GAP_PT)
 
         side_blocks = [
             block("p016b0012", 16, "MNLI Dev Accuracy", x0=75.6, y0=596.9, x1=81.8, y1=656.3),
@@ -79,15 +77,22 @@ class GeometryAndRegionTests(unittest.TestCase):
         ), 1)]
         self.assertEqual(regions.build_visual_regions(prose_blocks), [])
 
-    def test_merge_visual_regions_combines_adjacent_clusters_and_flags(self):
+        diagram_blocks = [
+            block("p002b0001", 2, "Add and Norm", x0=120, y0=120, x1=200, y1=136),
+            block("p002b0002", 2, "Mask for Head", x0=230, y0=120, x1=310, y1=136),
+            block("p002b0003", 2, "Input from Encoder", x0=330, y0=120, x1=430, y1=136),
+            block("p002b0004", 2, "Figure 1: System architecture.", x0=110, y0=200, x1=440, y1=220),
+        ]
+        dvids = {s for r in regions.build_visual_regions(diagram_blocks) for s in r["source_ids"]}
+        self.assertTrue({"p002b0001", "p002b0002", "p002b0003", "p002b0004"} <= dvids)
+
+    def test_merge_visual_regions_combines_adjacent_clusters(self):
         merged = regions.merge_visual_regions([
-            {"source_ids": ["a"], "bbox": (72, 100, 300, 120), "has_code_seed": True},
-            {"source_ids": ["b"], "bbox": (72, 128, 320, 145), "has_caption_seed": True},
+            {"source_ids": ["a"], "bbox": (72, 100, 300, 120)},
+            {"source_ids": ["b"], "bbox": (72, 128, 320, 145)},
             {"source_ids": ["c"], "bbox": (72, 200, 300, 220)},
         ])
-        self.assertEqual(len(merged), 2)
-        self.assertEqual((merged[0]["source_ids"], merged[0].get("has_code_seed"), merged[0].get("has_caption_seed")), (["a", "b"], True, True))
-        self.assertEqual(merged[1]["source_ids"], ["c"])
+        self.assertEqual([r["source_ids"] for r in merged], [["a", "b"], ["c"]])
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pipeline
@@ -41,19 +40,18 @@ class FinalRenderPlanTests(unittest.TestCase):
                   for i, k in enumerate(("a", "b"))]
         translations = {"a": "首先读取 A。", "b": "然后处理 b。"}
         item_a = render_plan.RenderItem("translated_text", ["a"], (20, 20, 180, 60), text=translations["a"], font_size=9.2, style_name="body")
-        # Duplicate overlapping item rejected
         dup_plan = render_plan.PageRenderPlan(1, items=[item_a, replace(item_a)], page_size=(200, 220), coverage=[render_plan.CoverageSource("a", "body")])
         checks, errors = pipeline.validate_final_page_plan(dup_plan, [blocks[0]], pipeline.load_fitz(), {"a": translations["a"]})
         self.assertTrue(checks["text_overlap_errors"] and checks["text_content_errors"] and errors)
-        # Disjoint fragments accepted
         split_plan = render_plan.PageRenderPlan(1, page_size=(200, 220), coverage=[render_plan.CoverageSource("a", "body")], items=[
             replace(item_a, bbox=(20, 20, 180, 40), text="首先读取"),
             replace(item_a, bbox=(20, 45, 180, 65), text="A。"),
         ])
         self.assertEqual(pipeline.validate_final_page_plan(split_plan, [blocks[0]], pipeline.load_fitz(), {"a": translations["a"]})[1], [])
-        # Reordering, truncation, punctuation/case mutation rejected
         for bad_items in (
             [replace(item_a, source_ids=["a", "b"], text=translations["b"] + translations["a"])],
+            [replace(item_a, source_ids=["a", "a"], text=translations["a"] + translations["a"])],
+            [replace(item_a, bbox=(20, 20, 180, 40)), replace(item_a, source_ids=["a", "b"], bbox=(20, 50, 180, 90), text=translations["a"] + translations["b"])],
             [replace(item_a, text="首先读取")],
             [replace(item_a, text="首先读取 a。")],
             [replace(item_a, text="首先读取 A？")],
@@ -61,21 +59,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             p = render_plan.PageRenderPlan(1, page_size=(200, 220), items=bad_items, coverage=[render_plan.CoverageSource("a", "body")])
             self.assertTrue(pipeline.validate_plan_text_content(1, blocks, translations, p))
 
-    def test_partial_source_remerged_below_visual_barrier_and_identical_sources_preserved(self):
-        translations = {"a": "首先读取文件。随后校验输入。", "b": "最后处理数据。"}
-        plan = render_plan.PageRenderPlan(2, items=[
-            render_plan.RenderItem("translated_text", ["a"], (20, 20, 180, 40), text="首先读取文件。", style_name="body", font_size=9.2),
-            render_plan.RenderItem("original_image_clip", [], (20, 45, 180, 75)),
-            render_plan.RenderItem("translated_text", ["a"], (20, 80, 180, 100), text="随后校验输入。", style_name="body", font_size=9.2),
-            render_plan.RenderItem("translated_text", ["b"], (20, 105, 180, 130), text="最后处理数据。", style_name="body", font_size=9.2),
-        ], coverage=[render_plan.CoverageSource(k, "body") for k in translations])
-        blocks = [{"id": k} for k in translations]
-        pipeline.merge_adjacent_body_text_flows(plan)
-        self.assertEqual(pipeline.validate_plan_text_content(2, blocks, translations, plan), [])
-        plan.items[0].text = "读取文件。"
-        self.assertTrue(pipeline.validate_plan_text_content(2, blocks, translations, plan))
-
-        # Identical text from two distinct sources is not flagged as duplicate
+    def test_identical_sources_preserved_without_false_duplicate_flag(self):
         a = {"id": "a", "page": 2, "text": "First paragraph.", "xMin": 20, "yMin": 20, "xMax": 180, "yMax": 60}
         b = {"id": "b", "page": 2, "text": "Second paragraph.", "xMin": 20, "yMin": 70, "xMax": 180, "yMax": 110}
         same_plan = pipeline.build_final_page_plan(2, [a, b], {"a": "相同的正文。", "b": "相同的正文。"}, (200, 240))
@@ -86,50 +70,24 @@ class FinalRenderPlanTests(unittest.TestCase):
             {"id": "v", "text": "Figure 1. Diagram.", "xMin": 20, "yMin": 20, "xMax": 100, "yMax": 80},
             {"id": "t", "text": "Body prose beside figure.", "xMin": 110, "yMin": 20, "xMax": 190, "yMax": 80},
         ]
-        # Dual rendering of same source rejected
         dual = render_plan.PageRenderPlan(1, page_size=(200, 200), items=[
             render_plan.RenderItem("original_image_clip", ["v"], (20, 20, 100, 80)),
             render_plan.RenderItem("translated_text", ["v"], (20, 100, 100, 130), text="图1", font_size=9.2, style_name="body"),
         ])
         self.assertTrue(any("both image and text layers" in e for e in render_plan.validate_plan_layout(dual, (200, 200), blocks)))
-        # Visual clip expanding over translated block's source_bbox rejected
         overcap = render_plan.PageRenderPlan(1, page_size=(200, 200), items=[
             render_plan.RenderItem("original_image_clip", ["v"], (20, 20, 150, 80)),
             render_plan.RenderItem("translated_text", ["t"], (110, 100, 190, 140), text="正文。", font_size=9.2, style_name="body"),
         ])
         self.assertTrue(any("overcaptures translated block t" in e for e in render_plan.validate_plan_layout(overcap, (200, 200), blocks)))
-        # Visual block rendered as text fails coverage even when OCR text is trivial
         bad_vis = render_plan.PageRenderPlan(1, page_size=(200, 200), coverage=[render_plan.CoverageSource("v", "figure_region")], items=[
             render_plan.RenderItem("translated_text", ["v"], (20, 20, 100, 80), text="一", font_size=9.2, style_name="body"),
         ])
         self.assertTrue(any("image clip" in e for e in render_plan.validate_plan_coverage(1, [{"id": "v", "text": "1"}], bad_vis)))
-        # Clip outside source block fails coverage
         off_clip = render_plan.PageRenderPlan(1, page_size=(200, 200), coverage=[render_plan.CoverageSource("v", "figure_region")], items=[
             render_plan.RenderItem("original_image_clip", ["v"], (120, 120, 170, 170)),
         ])
         self.assertTrue(any("outside" in e for e in render_plan.validate_plan_coverage(1, [blocks[0]], off_clip)))
-
-    def test_blank_image_clip_and_missing_output_page_detected_by_qa(self):
-        fitz = render_pdf.load_fitz()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source, output = root / "src.pdf", root / "out.pdf"
-            with fitz.open() as doc:
-                page = doc.new_page(width=100, height=100)
-                page.draw_rect((60, 60, 90, 90), fill=(0, 0, 0))
-                doc.save(source)
-                doc.save(output)
-            plan = render_plan.PageRenderPlan(1, page_size=(100, 100), output_page_num=1, items=[
-                render_plan.RenderItem("original_image_clip", ["blank"], (10, 10, 30, 30)),
-                render_plan.RenderItem("original_image_clip", ["dark"], (60, 60, 90, 90)),
-            ])
-            with fitz.open(source) as doc:
-                blank_errs = pipeline.detect_blank_image_clips(doc[0], plan, fitz)
-            self.assertEqual(len(blank_errs), 1)
-            self.assertIn("blank", blank_errs[0])
-            bad_page_plan = render_plan.PageRenderPlan(5, page_size=(100, 100), output_page_num=2)
-            with self.assertRaisesRegex(ValueError, "output page"):
-                pipeline.validate_document_quality([(5, [])], {}, [bad_page_plan], output_pdf_path=output)
 
     def test_failed_validation_blocks_drawing_closes_pdfs_and_preserves_existing_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,37 +111,7 @@ class FinalRenderPlanTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), previous)
             self.assertTrue(json.loads((root / "plans/page-001.render-plan.json").read_text())["validation_results"]["text_overlap_errors"])
 
-    def test_translation_entry_repairs_cached_response_once_and_rendering_keeps_final_text(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "source.pdf"
-            with pipeline.load_fitz().open() as doc:
-                doc.new_page(width=623, height=801)
-                doc.new_page(width=623, height=801)
-                doc.save(source)
-            selected = [(p, [{"id": f"p{p:03d}b0001", "page": p, "block_index": 1, "text": t, "xMin": 130, "yMin": y, "xMax": 486, "yMax": y + 40}])
-                        for p, t, y in [(1, "The history appears sequential to each process, and", 590),
-                                        (2, "of operations. Equivalently, each operation appears instantaneously.", 50)]]
-            job = {"job_dir": root, "plans_dir": root / "plans", "boundary_repairs_path": root / "repairs.json",
-                   "translations_path": root / "translations.json", "schema_path": root / "schema.json"}
-            translations = {"p001b0001": "未完成，并且", "p002b0001": "的操作。的操作。后续句子。"}
-            candidates = pipeline.detect_cross_page_sentence_splits(selected, bbox_lines_by_page={})
-            schema = translation_batch.items_object_schema(["key", "translation", "next_prefix_translation"])
-            req_key = translation_batch.json_request_key(pipeline._boundary_repair_prompt(candidates, translations), schema, "test", "low")
-            job["boundary_repairs_path"].write_text(json.dumps({"request_key": req_key, "repairs": {"p001b0001->p002b0001": {"translation": "完整句子。", "next_prefix_translation": "的操作。"}}}))
-            job["translations_path"].write_text(json.dumps(translations))
-            batches = pipeline.build_translation_batches(selected, 10000, page_size=(623, 801))
-            job["translations_path"].with_name("translations.cache.json").write_text(json.dumps({
-                translation_batch.translation_request_key(b, "test", "low"): {i["id"]: translations[i["id"]] for i in b.items} for b in batches
-            }))
-            with patch("subprocess.run", side_effect=AssertionError("cached repair must not invoke Codex")):
-                final, count = pipeline.translate_pages(selected, (623, 801), job, pipeline.DocumentOptions(model="test"))
-                result = pipeline.write_vector_pdf(source, root / "output.pdf", selected, final, 72, job)
-                repeated = pipeline.write_vector_pdf(source, root / "repeated.pdf", selected, final, 72, job)
-            self.assertEqual((count, result.translations["p002b0001"], repeated.translations["p002b0001"]), (2, "的操作。后续句子。", "的操作。后续句子。"))
-            self.assertEqual(json.loads(job["translations_path"].read_text()), translations)
-
-    def test_subset_qa_checks_drawn_plan_with_each_pages_actual_dimensions(self):
+    def test_subset_render_uses_each_pages_actual_dimensions_and_output_index(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, output = root / "source.pdf", root / "output.pdf"
@@ -197,12 +125,6 @@ class FinalRenderPlanTests(unittest.TestCase):
             result = pipeline.write_vector_pdf(source, output, selected, translations, 72, job)
             self.assertEqual([p.page_size for p in result.plans], [(420, 300), (300, 300)])
             self.assertEqual([p.output_page_num for p in result.plans], [1, 2])
-            before = [render_plan.render_plan_json_dumps(p) for p in result.plans]
-            args = SimpleNamespace(strict_qa=True, qa_mode="sample", qa_sample_size=0, qa_batch_chars=7000, model="test", reasoning_effort="low", retries=1)
-            with patch.object(pipeline.qa, "choose_items_for_qa", return_value=[]):
-                report = pipeline.run_qa_for_job(selected, job, args, output_pdf_path=output, render_result=result, source_pdf_path=source)
-            self.assertEqual([render_plan.render_plan_json_dumps(p) for p in result.plans], before)
-            self.assertEqual((report["checked_pages"], report["deterministic_issue_count"]), ([2, 3], 0))
 
 
 if __name__ == "__main__":

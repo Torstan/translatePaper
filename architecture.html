@@ -29,44 +29,39 @@ section { border-top:1px solid var(--line); padding:.7rem 0 }
 </style>
 <main>
 <h1>PDF translation pipeline</h1>
-<p>Both command-line tools translate English PDF papers into vector Chinese PDFs. Each document waits for source analysis, cached Codex translation, single-pass checked rendering, and optional deterministic/semantic QA.</p>
+<p>A single CLI translates one English PDF paper or a directory of papers into vector Chinese PDFs. Each document runs PyMuPDF source analysis, cached Codex translation, pure-geometry layout, and mandatory pre-draw validation before drawing.</p>
 <figure>
-<svg viewBox="0 0 850 460" role="group" aria-label="Translation workflow. Select a linked stage for its implementation and failure conditions.">
+<svg viewBox="0 0 850 455" role="group" aria-label="Translation workflow. Select a linked stage for its implementation and failure conditions.">
 <defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7z" style="fill:var(--line)"/></marker></defs>
 <path class="edge" d="M216 62v37"/><text class="label" x="230" y="88">select source pages</text>
 <path class="edge" d="M216 150v43"/><text class="label" x="230" y="177">pass roles &amp; translatable IDs</text>
 <path class="edge" d="M216 242v43"/><text class="label" x="230" y="268">pass final translations</text>
-<path class="edge" d="M216 334v54"/><text class="label" x="230" y="365">write checked pages</text>
-<path class="edge optional" d="M366 412h106"/><text class="label" x="380" y="402">if QA</text>
+<path class="edge" d="M216 334v50"/><text class="label" x="230" y="363">write checked pages</text>
 <path class="edge" d="M366 124h106"/><text class="label" x="381" y="114">extract</text>
 <path class="edge optional" d="M366 217h106"/><text class="label" x="373" y="207">cache miss</text>
 <path class="edge" d="M366 309h106"/><text class="label" x="381" y="299">draw</text>
-<a href="#entry"><rect x="66" y="12" width="300" height="50"/><text x="82" y="43">Single PDF or directory CLI</text></a>
-<a href="#source"><rect x="66" y="100" width="300" height="50"/><text x="82" y="131">Source analysis &amp; visual regions</text></a>
-<a href="#translation"><rect x="66" y="193" width="300" height="50"/><text x="82" y="224">Translation batches &amp; repairs</text></a>
-<a href="#drawing"><rect x="66" y="285" width="300" height="50"/><text x="82" y="316">Single-pass layout &amp; validation</text></a>
-<rect x="66" y="388" width="300" height="50"/><text x="82" y="419">Translated PDF &amp; plan snapshots</text>
-<text x="482" y="130">Poppler pdftotext · PyMuPDF fallback</text>
+<a href="#entry"><rect x="66" y="12" width="300" height="50"/><text x="82" y="43">Unified PDF / directory CLI</text></a>
+<a href="#source"><rect x="66" y="100" width="300" height="50"/><text x="82" y="131">PyMuPDF source &amp; visual regions</text></a>
+<a href="#translation"><rect x="66" y="193" width="300" height="50"/><text x="82" y="224">Fixed batches &amp; text cleanup</text></a>
+<a href="#drawing"><rect x="66" y="285" width="300" height="50"/><text x="82" y="316">Pure-geometry layout &amp; checks</text></a>
+<rect x="66" y="384" width="300" height="50"/><text x="82" y="415">Translated PDF &amp; plan snapshots</text>
+<text x="482" y="130">PyMuPDF dict extraction · SHA-256 cache</text>
 <text x="482" y="223">Codex CLI · request-key cache</text>
-<text x="482" y="315">PyMuPDF · native images &amp; clips</text>
-<a href="#qa"><rect x="478" y="388" width="303" height="50" stroke-dasharray="6 4"/><text x="492" y="419">Unified QA &amp; job summary</text></a>
+<text x="482" y="315">PyMuPDF · uniform clips &amp; CJK text</text>
 </svg>
-<figcaption>Solid arrows show required work. Dashed arrows show conditional work. Any mandatory plan validation error prevents drawing and preserves existing output PDFs.</figcaption>
+<figcaption>Solid arrows show required work. Dashed arrows show conditional work. Any mandatory plan validation error blocks drawing and preserves existing output PDFs.</figcaption>
 </figure>
-<section id="entry"><h2>Document entry points</h2>
-<div class="flow">PDF selection → DocumentOptions → translate_document → job result</div>
-<p>The directory CLI schedules document workers and writes sorted batch summaries. Both CLIs invoke <code>pipeline.translate_document</code>. An empty page selection fails before translation. <a href="translate_pdf_parallel.py">Directory CLI</a> · <a href="translate_pdf_via_codex.py">Single-PDF CLI</a> · <a href="pipeline.py">Document workflow</a></p></section>
-<section id="source"><h2>Source analysis assigns roles before translation</h2>
-<div class="flow">PDF → pdftotext XML (or PyMuPDF fallback) → visual regions → PageSourceAnalysis</div>
-<p><code>_parse_bbox_xml</code> parses page blocks and line rows in one XML pass, cached by PDF SHA-256 and page range. <code>classify.py</code> detects running headers from source evidence, bibliography continuations, headings, formulas, and code blocks. <code>regions.py</code> groups visual regions, merges adjacent clusters, and caps clip expansion against translated prose. <a href="classify.py">Classification</a> · <a href="regions.py">Visual regions</a> · <a href="geometry.py">Rectangle operations</a></p></section>
-<section id="translation"><h2>Translation validates each response before caching</h2>
-<div class="flow">Fixed batches → request-key lookup → Codex on miss → cross-page repair → finalize</div>
-<p>Page workers execute prepared batches with atomic per-batch saves; unverified legacy caches are ignored. Cross-page sentence splits are repaired with request-key caching, and <code>finalize_translations</code> strips confirmed running headers and reflows soft breaks without mutating cached raw responses. <a href="translation_batch.py">Batch execution and cache</a> · <a href="pipeline.py">Finalization</a></p></section>
-<section id="drawing"><h2>Single-pass vector layout and mandatory pre-draw validation</h2>
-<div class="flow">PageRenderPlan + native images → layout_page_plan → validate_final_page_plan → draw</div>
-<p>Native source images are planned before layout; selectable original text may overlay a native image where its source block covers the intersection. <code>layout_page_plan</code> runs once using fixed <code>DOCUMENT_STYLES</code> hierarchy with compact body shrink (5.0–9.2pt) on overflow. <code>validate_final_page_plan</code> enforces coverage, exact-once text conservation, bounds, protected overlap (&gt;6pt &amp; &gt;5%), layer exclusivity, text overlap, style, and fit before PyMuPDF drawing, writing diagnostic snapshots to <code>plans/page-NNN.render-plan.json</code>. <a href="render_plan.py">Plan and validation</a> · <a href="layout.py">Layout and fit</a> · <a href="render_pdf.py">PDF drawing</a> · <a href="DECISIONS.md">Decisions</a></p></section>
-<section id="qa"><h2>Optional unified deterministic and semantic QA</h2>
-<div class="flow">Actual plans &amp; PDF → validate_document_quality (blank clips + page count) + backtranslation → qa_summary.json</div>
-<p><code>run_qa_for_job</code> reuses the drawn in-memory plans to check translation quality, blank source clips via PyMuPDF pixmaps, and output PDF page count into <code>deterministic_quality_report.json/.md</code>, then runs stride-sampled backtranslation via <code>qa_semantic.py</code> (shared with <code>backtranslate_check.py</code>). <code>--strict-qa</code> fails the job on deterministic QA errors after writing all reports. <a href="qa_semantic.py">Semantic QA</a> · <a href="backtranslate_check.py">Standalone semantic QA</a> · <a href="README.md#qa-artifacts">Artifacts and options</a></p></section>
+<section id="entry"><h2>Document entry point</h2>
+<div class="flow">--pdf or --source-dir → DocumentOptions → translate_document → summary</div>
+<p><code>translate_pdf_parallel.py</code> handles both single-PDF runs (<code>--pdf</code>) and concurrent directory runs (<code>--source-dir</code> / <code>--target-dir</code>) with sorted batch summaries. Both modes call <code>pipeline.translate_document</code>, and an empty page selection fails before translation. <a href="translate_pdf_parallel.py">Unified CLI</a> · <a href="pipeline.py">Document workflow</a></p></section>
+<section id="source"><h2>PyMuPDF extraction and source analysis</h2>
+<div class="flow">PDF → extract_pdf_source (PyMuPDF) → visual regions → PageSourceAnalysis</div>
+<p><code>extract_pdf_source</code> extracts blocks and line rows directly via PyMuPDF and caches them by PDF SHA-256 and page range. <code>classify.py</code> detects running headers from source evidence, bibliography continuations, headings, formulas, and code blocks. <code>regions.py</code> builds, merges, pads, and caps visual regions against translated prose. <a href="classify.py">Classification</a> · <a href="regions.py">Visual regions</a></p></section>
+<section id="translation"><h2>Cached batch translation and cleanup</h2>
+<div class="flow">Fixed batches → request-key lookup → Codex on miss → finalize_translations</div>
+<p><code>translation_batch.run_batches</code> executes fixed per-page chunks with request-key caching, strict payload validation, and atomic per-batch saves; unverified legacy caches are ignored. <code>finalize_translations</code> strips confirmed running headers and reflows soft breaks without mutating cached raw responses. <a href="translation_batch.py">Batch execution and cache</a> · <a href="pipeline.py">Finalization</a></p></section>
+<section id="drawing"><h2>Pure-geometry layout, pre-draw validation, and PDF drawing</h2>
+<div class="flow">PageRenderPlan + native image clips → layout_page_plan → validate_final_page_plan → draw</div>
+<p>Native source images are planned uniformly as page clips before layout; selectable original text may overlay a native image where its source block covers the intersection. <code>layout_page_plan</code> adjusts only box geometry and compact body font size (5.0–9.2pt within fixed <code>DOCUMENT_STYLES</code>) without mutating text. <code>validate_final_page_plan</code> enforces coverage, source-image coverage, exact-once text conservation, bounds, protected overlap (&gt;6pt &amp; &gt;5%), layer exclusivity, text overlap, style hierarchy, and text fit before PyMuPDF drawing, writing diagnostic snapshots to <code>plans/page-NNN.render-plan.json</code>. <a href="render_plan.py">Plan, geometry &amp; validation</a> · <a href="layout.py">Layout and fit</a> · <a href="render_pdf.py">PDF drawing</a> · <a href="DECISIONS.md">Decisions</a> · <a href="README.md#requirements">Contracts</a></p></section>
 </main>
 </html>

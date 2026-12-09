@@ -22,7 +22,7 @@ page fixture. A change affects which plans pass validation before drawing.
 
 ## Single vector rendering pipeline and removal of unused modes
 
-Accepted 2026-12-08. Both CLIs (`translate_pdf_via_codex.py` and
+Accepted 2026-12-08 (partially superseded 2026-12-09 by [Single-layer plan validation and retirement of parallel ownership/QA/policy subsystems](#single-layer-plan-validation-and-retirement-of-parallel-ownershipqapolicy-subsystems) and [Minimalist single-CLI pipeline, PyMuPDF extraction, pure-geometry layout, and retirement of post-render QA and cross-page repair](#minimalist-single-cli-pipeline-pymupdf-extraction-pure-geometry-layout-and-retirement-of-post-render-qa-and-cross-page-repair) for `translate_pdf_via_codex.py`, which is merged into `translate_pdf_parallel.py`). Both CLIs (`translate_pdf_via_codex.py` and
 `translate_pdf_parallel.py`) and `pipeline.py` now support only vector PDF
 rendering; `--render-mode raster`, `qa_directory_backtranslation.py`,
 unexposed options (`DocumentOptions.batch_scope`, `DocumentOptions.strict_body_flow`),
@@ -49,7 +49,7 @@ the gap.
 
 ## Retirement of unvendored OCR, unused parsers, dormant splitters, and redundant PNG paths
 
-Accepted 2026-12-08. Four unused or redundant production subsystems are retired
+Accepted 2026-12-08 (partially superseded 2026-12-09 by [Minimalist single-CLI pipeline, PyMuPDF extraction, pure-geometry layout, and retirement of post-render QA and cross-page repair](#minimalist-single-cli-pipeline-pymupdf-extraction-pure-geometry-layout-and-retirement-of-post-render-qa-and-cross-page-repair) for Poppler `pdftotext` extraction, which is replaced by direct PyMuPDF extraction). Four unused or redundant production subsystems are retired
 to keep the vector pipeline lean and verifiable:
 
 1. **Unvendored RapidOCR fallback and `--force-ocr`** (`pipeline.py`, `regions.py`,
@@ -85,7 +85,7 @@ required.
 
 ## Retirement of paper-specific repair heuristics and single-owner QA/layout boundaries
 
-Accepted 2026-12-09 (partially superseded 2026-12-09 by [Single-layer plan validation and retirement of parallel ownership/QA/policy subsystems](#single-layer-plan-validation-and-retirement-of-parallel-ownershipqapolicy-subsystems) for `ownership.py`, `qa_visual.py`, and the `layout_role`/`font_policy` policy tables; the heuristic retirements, single-pass XML extraction, and shared backtranslation sampling remain active). Paper-specific repair heuristics with zero active
+Accepted 2026-12-09 (partially superseded 2026-12-09 by [Single-layer plan validation and retirement of parallel ownership/QA/policy subsystems](#single-layer-plan-validation-and-retirement-of-parallel-ownershipqapolicy-subsystems) and [Minimalist single-CLI pipeline, PyMuPDF extraction, pure-geometry layout, and retirement of post-render QA and cross-page repair](#minimalist-single-cli-pipeline-pymupdf-extraction-pure-geometry-layout-and-retirement-of-post-render-qa-and-cross-page-repair) for `ownership.py`, `qa_visual.py`, `qa_semantic.py`, `backtranslate_check.py`, `pdftotext` XML extraction, cross-page sentence repair, and the `layout_role`/`font_policy` policy tables; the heuristic retirements remain active). Paper-specific repair heuristics with zero active
 golden-fixture coverage are retired, and duplicated layout/QA responsibilities
 are collapsed to single owners:
 
@@ -128,7 +128,7 @@ defect that existing layout and ownership rules cannot solve.
 
 ## Single-layer plan validation and retirement of parallel ownership/QA/policy subsystems
 
-Accepted 2026-12-09. To eliminate parallel state models, triple-redundant
+Accepted 2026-12-09 (partially superseded 2026-12-09 by [Minimalist single-CLI pipeline, PyMuPDF extraction, pure-geometry layout, and retirement of post-render QA and cross-page repair](#minimalist-single-cli-pipeline-pymupdf-extraction-pure-geometry-layout-and-retirement-of-post-render-qa-and-cross-page-repair) for optional post-render QA (`run_qa_for_job`, `qa_semantic.py`, `backtranslate_check.py`); mandatory single-layer pre-draw validation and fixed `DOCUMENT_STYLES` remain active). To eliminate parallel state models, triple-redundant
 validation passes, and paper-specific heuristics across `classify.py`,
 `regions.py`, `ownership.py`, `render_plan.py`, `layout.py`, `qa_visual.py`,
 and `pipeline.py`, four over-engineered subsystems are retired or consolidated
@@ -172,3 +172,64 @@ moderate (restoring retired modules from git history before this decision);
 revisit only when a real offline CLI consumer requires loading saved JSON plans
 or a reproducible fixture demonstrates a general defect that single-layer plan
 validation and layout cannot express.
+
+## Minimalist single-CLI pipeline, PyMuPDF extraction, pure-geometry layout, and retirement of post-render QA and cross-page repair
+
+Accepted 2026-12-09. Following a full simplification audit of `main` (2,917 LOC
+across 12 production modules) with an approved target of reducing production
+code by at least 1,000 lines without harming readability or mandatory pre-draw
+safety gates, the following subsystems and duplicate layers are retired or
+consolidated:
+
+1. **Pure-geometry layout (`layout.py`, `pipeline.py`)**: Retired the three
+   text-mutating layout passes (`merge_contained_text_fragments`,
+   `merge_adjacent_body_text_flows`, and `split_translated_text_around_protected`).
+   Offline ablation across all seven tracked golden fixtures demonstrated zero
+   layout, overlap, style, fit, or content-conservation failures without them.
+   Layout now only adjusts geometry and compact body font size
+   (`expand_text_boxes_to_fit`, `rebalance_body_text_flows`,
+   `fit_compact_body_items`), simplifying exact-once text conservation checks
+   in `validate_plan_text_content` and eliminating `wrap_mixed_pdf_text` vs.
+   `drawable_pdf_line_tokens` duplicate tokenization.
+2. **Retired optional post-render QA and backtranslation (`backtranslate_check.py`,
+   `qa_semantic.py`, `pipeline.run_qa_for_job`, `validate_document_quality`)**:
+   Mandatory pre-draw validation (`validate_final_page_plan`) already blocks
+   invalid PDFs before drawing. Removing the post-render QA wrapper eliminates
+   double/triple re-validation of already-checked plans and the noisy, extra-cost
+   Codex backtranslation pass (`SequenceMatcher`).
+3. **Retired cross-page sentence split LLM repair (`pipeline.py`)**: Removed the
+   second Codex CLI pass (`detect_cross_page_sentence_splits`,
+   `postprocess_cross_page_sentence_splits`, `boundary_sentence_repairs.json`,
+   and exact Chinese prefix stripping), which depended on fragile word-list
+   regexes and had zero golden fixture coverage.
+4. **Unified PyMuPDF source extraction (`pipeline.py`)**: Replaced external
+   Poppler `pdftotext -bbox-layout`, fake XHTML serialization
+   (`pymupdf_bbox_html`), and XML parsing (`_parse_bbox_xml`) with direct
+   PyMuPDF `page.get_text("dict")` extraction cached alongside line rows,
+   removing the external Poppler binary dependency and test-only hook
+   `_default_parse_bbox`.
+5. **Single unified CLI and uniform native-image clips (`translate_pdf_parallel.py`,
+   retired `translate_pdf_via_codex.py`, `render_pdf.py`, `regions.py`)**:
+   Merged single-PDF (`--pdf` / `--pdf-output`) and directory (`--source-dir` /
+   `--target-dir`) modes into `translate_pdf_parallel.py`. Retired raw-stream
+   `source_image_xref` branching and `grouped_image_row_clips` so all preserved
+   native source images render uniformly via PyMuPDF `get_pixmap` clips inside
+   `render_pdf.render_plan_item` at `dpi`, and retired unused `regions.py` seed
+   flags, dead `metadata`/`footer` styles, `RenderItem.color`, and untested
+   `should_preserve_first_page_metadata_as_image`.
+6. **Lean classification, region clustering, and geometry consolidation
+   (`classify.py`, `regions.py`, `render_plan.py`, `geometry.py`,
+   `translation_batch.py`)**: Deduplicated regexes and reference/caption
+   matchers, moved visual-region finalization into `regions.finalize_visual_regions`,
+   replaced the paper-specific `DiveintoClaudeCode` glossary in
+   `translation_batch.make_prompt` with general academic instructions, and
+   folded core rectangle helpers into `render_plan.py` (retiring `geometry.py`).
+
+Alternative considered: keeping Tier 2/Tier 3 subsystems behind deprecated CLI
+flags or compatibility wrappers. Rejected because pure dead-code cleanup alone
+only recovers ~340 LOC, while retaining dormant optional subsystems keeps
+duplicate validation, second LLM passes, and external Poppler coupling alive.
+Reversal is straightforward from git history before this decision; revisit any
+retired subsystem only when concrete reproducible PDF fixtures demonstrate a
+general document-class requirement that the streamlined vector pipeline cannot
+satisfy.

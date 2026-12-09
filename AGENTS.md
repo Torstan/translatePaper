@@ -30,44 +30,42 @@ tests, fixtures in this project.
 
 See the [architecture overview](architecture.html), the [CLI and pipeline
 contracts](README.md#requirements) and the [shared validation decision](DECISIONS.md).
-The single-PDF and directory CLIs call `pipeline.translate_document`.
-The following boundaries apply to both entry points.
+The unified CLI (`translate_pdf_parallel.py`, supporting both `--pdf` and
+`--source-dir`) calls `pipeline.translate_document`. The following boundaries
+apply to all callers.
 
-- Source analysis (`classify.py`, `regions.py`, `pipeline.analyze_page_source`)
-  owns content roles, visual region clustering, source identity, reading
-  relationships, duplicate detection, and per-page dimensions. Translation
-  results, model choice, and worker count must not redefine those source facts.
-  Keep source page numbers distinct from output page numbers.
-- Translation (`translation_batch.py`, `pipeline.translate_pages`) owns task
-  construction, response validation, cross-page boundary repairs, and final
-  text normalization. Downstream rendering receives final translations, not raw
-  responses or repair steps. Worker count controls execution concurrency, not
-  task content.
+- Source extraction and analysis (`classify.py`, `regions.py`,
+  `pipeline.extract_pdf_source`, `pipeline.analyze_page_source`) own PyMuPDF
+  block/line extraction, content roles, visual region clustering, source
+  identity, duplicate detection, and per-page dimensions. Translation results,
+  model choice, and worker count must not redefine those source facts. Keep
+  source page numbers distinct from output page numbers.
+- Translation (`translation_batch.py`, `pipeline.translate_pages`) owns fixed
+  batch construction, request-key caching, response validation, and
+  deterministic text cleanup (`finalize_translations`). Downstream rendering
+  receives final translations without mutating cached raw responses. Worker
+  count controls execution concurrency, not task content.
 - Rendering planning (`pipeline.build_page_render_plan`, `render_plan.py`)
   chooses how each source item is represented and records its source mapping
-  and coverage obligation. Single-pass layout (`pipeline.layout_page_plan`,
-  `layout.py`) chooses geometry and compact body font fit (`5.0pt..9.2pt`)
-  within fixed `DOCUMENT_STYLES`; it must not rewrite translations or
-  reclassify source content. Diagnostic reasons such as `fallback_reason` do
-  not grant layout or font permissions.
+  and coverage obligation. Pure-geometry layout (`pipeline.layout_page_plan`,
+  `layout.py`) adjusts only box geometry and compact body font fit
+  (`5.0pt..9.2pt`) within fixed `DOCUMENT_STYLES`; it never rewrites, merges,
+  or splits translated text or reclassifies source content.
 - After layout, `pipeline.validate_final_page_plan` validates coverage,
   source-image coverage, exact-once text conservation, bounds, protected
   overlaps, layer exclusivity, text overlaps, style hierarchy, and text fit
-  before drawing. Structural errors block drawing regardless of optional QA
-  settings; optional QA (`pipeline.run_qa_for_job`) adds translation-quality,
-  blank-clip (via PyMuPDF), output-page-count, and backtranslation checks.
+  before drawing. Structural errors always block drawing and leave existing
+  output PDFs unchanged.
 - PDF drawing (`render_pdf.py`, `pipeline.write_vector_pdf`) consumes the
   checked vector plan without inventing new content, fallbacks, or geometry.
-  Native source images are planned before layout; drawing does not copy images
-  outside the plan.
+  Native source images are planned uniformly as page clips before layout;
+  drawing does not copy images outside the plan.
 - Ordinary callers use `pipeline.translate_document`; internal orchestration
   uses complete translation and final-plan operations rather than sequencing
   internal stages. Reuse existing modules and records; add files, stage types,
   or registries only for demonstrated responsibilities.
 - Cache extraction and model calls when their actual inputs justify reuse. Keep
-  final plans (`page-NNN.render-plan.json`) and QA reports as traceable
-  diagnostic artifacts; optional QA acceptance remains a policy decision,
-  separate from mandatory pre-draw checks.
+  final plans (`page-NNN.render-plan.json`) as traceable diagnostic artifacts.
 
 ## Translation And Rendering Rules
 
@@ -80,7 +78,7 @@ The following boundaries apply to both entry points.
   reported. It must not be silently dropped.
 - Visual regions should protect source figures, formulas, tables, code, and
   other non-translated content without swallowing nearby body prose.
-- Fallbacks must be explicit in render items, coverage ledgers, and QA reports.
+- Fallbacks must be explicit in render items and coverage ledgers.
   Avoid hidden fallbacks that make generated PDFs look successful while losing
   source content.
 
@@ -114,9 +112,10 @@ PYTHONPYCACHEPREFIX=/tmp/translatePaper_pycache \
 The seven tracked fixture pages run offline without Codex calls or external
 local caches.
 
-For rendering or visual-QA changes, run at least one deterministic sample or
-fixture path that writes render plans and visual-QA reports. Inspect the report
-for issue counts and artifact paths before claiming the change is complete.
+For rendering or layout changes, run at least one deterministic sample or
+fixture path that writes render plans (`page-NNN.render-plan.json`). Inspect
+the plan's `validation_results` for issue counts and artifact paths before
+claiming the change is complete.
 
 ## Commit Discipline
 

@@ -22,7 +22,7 @@ class LayoutModuleTests(unittest.TestCase):
         self.assertEqual(layout.text_style("missing").font_size, layout.BODY_FONT_SIZE)
 
         fitz = FakeFitz()
-        self.assertEqual(layout.wrap_mixed_pdf_text(fitz, "alpha beta 中文", max_width=30.0, font_size=10.0), [["alpha"], ["beta", " ", "中", "文"]])
+        self.assertEqual(layout.wrap_mixed_pdf_text(fitz, "alpha beta 中文", max_width=30.0, font_size=10.0), [["alpha"], ["beta ", "中文"]])
         with patch.object(layout, "MATH_VECTOR_FONT_PATHS", ("/missing/STIXMath-Regular.otf",)), patch.object(layout, "_MATH_FITZ_FONT", None):
             self.assertEqual(layout.pdf_token_font_spec("≤")[0], "helv")
             self.assertGreater(layout.pdf_token_width(fitz, "≤", 10.0), 0.0)
@@ -36,16 +36,8 @@ class LayoutModuleTests(unittest.TestCase):
                 item = render_plan.RenderItem("translated_text", ["b"], (20, 20, 200, 80), text="文本", style_name=style, font_size=size)
                 self.assertEqual(not layout.text_item_style_issues(item, {cls}), ok)
 
-    def test_split_around_protected_expand_and_compact_body_fit(self):
+    def test_expand_and_compact_body_fit(self):
         fitz = FakeFitz()
-        plan = render_plan.PageRenderPlan(7, items=[
-            render_plan.RenderItem("original_image_clip", ["fig"], (100.0, 100.0, 180.0, 160.0)),
-            render_plan.RenderItem("translated_text", ["body"], (90.0, 90.0, 220.0, 180.0), text="第一句。第二句。", font_size=layout.BODY_FONT_SIZE, style_name="body"),
-        ], coverage=[render_plan.CoverageSource("body", "body")])
-        layout.split_translated_text_around_protected(plan, page_size=(300.0, 300.0), fitz=fitz)
-        self.assertTrue(all(i.fallback_reason == "split_around_visual" for i in plan.items if i.kind == "translated_text"))
-        self.assertEqual(render_plan.validate_plan_layout(plan, (300.0, 300.0)), [])
-
         expand_plan = render_plan.PageRenderPlan(2, items=[
             render_plan.RenderItem("translated_text", ["b1"], (70.0, 120.0, 520.0, 127.0), text="该名称源自西班牙语中表示 turtle 的词。", font_size=layout.BODY_FONT_SIZE, style_name="body"),
             render_plan.RenderItem("translated_text", ["b2"], (70.0, 170.0, 520.0, 190.0), text="下一段中文。", font_size=layout.BODY_FONT_SIZE, style_name="body"),

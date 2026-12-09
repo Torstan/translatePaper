@@ -44,33 +44,6 @@ class ReferenceContinuationBatchTests(unittest.TestCase):
 
 
 class TranslationBatchTests(unittest.TestCase):
-    def test_boundary_repair_cache_requires_unchanged_inputs_and_validates_prefix(self):
-        pages = [
-            (1, [{"id": "p001b0001", "page": 1, "block_index": 1, "text": "The history appears sequential to each process, and", "xMin": 130, "yMin": 590, "xMax": 486, "yMax": 630}]),
-            (2, [{"id": "p002b0001", "page": 2, "block_index": 1, "text": "of operations. Equivalently, each operation appears instantaneously.", "xMin": 130, "yMin": 50, "xMax": 486, "yMax": 90}]),
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            job = {"job_dir": root, "boundary_schema_path": root / "schema.json", "boundary_repairs_path": root / "repairs.json"}
-            raw = {"p001b0001": "未完成，并且", "p002b0001": "的操作。后续句子。"}
-            calls = []
-
-            def run(cmd, **kwargs):
-                calls.append(kwargs["input"])
-                Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({"items": [{
-                    "key": "p001b0001->p002b0001", "translation": f"完整句子{len(calls)}。", "next_prefix_translation": "",
-                }]}))
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-
-            with patch("subprocess.run", side_effect=run):
-                first = pipeline.postprocess_cross_page_sentence_splits(pages, raw, job_paths=job, model="test")
-                repeated = pipeline.postprocess_cross_page_sentence_splits(pages, raw, job_paths=job, model="test")
-                changed = pipeline.postprocess_cross_page_sentence_splits(pages, {**raw, "p002b0001": "修改后的译文。"}, job_paths=job, model="test")
-            self.assertEqual((first["p001b0001"], repeated["p001b0001"], changed["p001b0001"], len(calls)),
-                             ("完整句子1。", "完整句子1。", "完整句子2。", 2))
-        with self.assertRaises(ValueError):
-            pipeline.validate_boundary_repair_payload({"items": [{"key": "k", "translation": "ok", "next_prefix_translation": None}]}, {"k"})
-
     def test_batches_retry_invalid_stale_and_nonzero_payloads_before_caching(self):
         good = json.dumps({"items": [{"id": "p001b0001", "translation": "  第一段。  "}]})
         stale = json.dumps({"items": [{"id": "p001b0001", "translation": "旧译文"}]})

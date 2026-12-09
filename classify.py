@@ -1,24 +1,23 @@
 import math
 import re
 
-from geometry import bbox_center, bbox_overlap_height, bbox_overlap_width, block_bbox
-
 HEURISTIC_HEADING_MAX_CHARS = 120
 HEADING_NUMBER_TITLE_MAX_GAP_PT = 90.0
 NORMAL_TRANSLATED_CLASSES = {"body", "heading", "subheading", "title"}
-ENGLISH_FUNCTION_WORDS = {
-    "a", "an", "and", "are", "as", "be", "because", "by", "can", "for", "from",
-    "has", "have", "if", "in", "is", "it", "not", "of", "on", "or", "that",
-    "the", "their", "then", "there", "this", "to", "we", "which", "with",
-}
+ENGLISH_FUNCTION_WORDS = frozenset(
+    "a an and are as be because by can for from has have if in is it not of on or that the their then there this to we which with".split()
+)
 STRUCTURAL_ALL_CAPS_HEADINGS = {
-    "ABSTRACT", "ACKNOWLEDGEMENTS", "ACKNOWLEDGMENTS", "APPENDIX", "BACKGROUND",
-    "BIBLIOGRAPHY", "CONCLUSION", "CONCLUSIONS", "DISCUSSION", "EVALUATION",
-    "EXPERIMENTS", "IMPLEMENTATION", "IMPLEMENTATIONS", "INTRODUCTION",
-    "LIMITATIONS", "METHODOLOGY", "METHODS", "PRELIMINARIES", "REFERENCES",
-    "RELATED WORK", "RESULTS",
+    "ABSTRACT", "ACKNOWLEDGEMENTS", "ACKNOWLEDGMENTS", "APPENDIX", "BACKGROUND", "BIBLIOGRAPHY", "CONCLUSION",
+    "CONCLUSIONS", "DISCUSSION", "EVALUATION", "EXPERIMENTS", "IMPLEMENTATION", "IMPLEMENTATIONS", "INTRODUCTION",
+    "LIMITATIONS", "METHODOLOGY", "METHODS", "PRELIMINARIES", "REFERENCES", "RELATED WORK", "RESULTS",
 }
+_URL_RE = re.compile(r"https?://\S+", flags=re.I)
+_SENTENCE_END_RE = re.compile(r"[.!?][\"')\]）】”’]*")
 _CAPTION_NUM = r"\d+[0-9il]*(?:[-‐‑‒–—.]\d+[0-9il]*)?"
+_CAPTION_RE = re.compile(rf"^(?:fig\.?|figure|table){_CAPTION_NUM}[:.|]")
+_TABLE_CAPTION_RE = re.compile(rf"^table{_CAPTION_NUM}[:.|]")
+_HEADER_TITLE_RE = re.compile(r"[A-Z][A-Za-z-]+(?:\s+[A-Z][A-Za-z-]+){0,3}")
 _REF_YEAR_RE = r"(?:18|19|20)\d{2}[a-z]?"
 _REF_VENUE_RE = re.compile(
     r"\b(?:proceedings|conference|journal|transactions|workshop|symposium|"
@@ -48,6 +47,14 @@ def normalize_text(text: str) -> str:
     return re.sub(r"[ \t]+", " ", re.sub(r"\n\s+", "\n", re.sub(r"\s+\n", "\n", text.replace("\xad", "")))).strip()
 
 
+def _flatten_ref_text(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"(?<=\w)-\n(?=\w)", "", normalize_text(text))).strip()
+
+
+def _nonempty_lines(text: str) -> list[str]:
+    return [ln.strip() for ln in normalize_text(text).split("\n") if ln.strip()]
+
+
 def cjk_char_count(text: str) -> int:
     return len(re.findall(r"[\u4e00-\u9fff]", text))
 
@@ -74,25 +81,21 @@ def is_page_number(text: str) -> bool:
 
 def is_trivial_keep(text: str) -> bool:
     s = text.strip()
-    return not s or is_page_number(s) or bool(re.fullmatch(r"https?://\S+", s))
+    return not s or is_page_number(s) or bool(_URL_RE.fullmatch(s))
 
 
-def is_table_caption(text: str) -> bool:
-    return bool(re.match(rf"^table{_CAPTION_NUM}[:.|]", re.sub(r"\s+", "", normalize_text(text).split("\n", 1)[0].lower())))
-
-
-def is_visual_caption(text: str) -> bool:
-    return bool(re.match(rf"^(?:fig\.?|figure|table){_CAPTION_NUM}[:.|]", re.sub(r"\s+", "", normalize_text(text).split("\n", 1)[0].lower())))
+def is_visual_caption(text: str, *, table_only: bool = False) -> bool:
+    pat = _TABLE_CAPTION_RE if table_only else _CAPTION_RE
+    return bool(pat.match(re.sub(r"\s+", "", normalize_text(text).split("\n", 1)[0].lower())))
 
 
 def contains_visual_caption(text: str) -> bool:
-    lines = [ln.strip() for ln in normalize_text(text).lower().split("\n") if ln.strip()]
-    for idx, line in enumerate(lines):
-        if re.match(rf"^(?:fig\.?|figure|table){_CAPTION_NUM}[:.|]", re.sub(r"\s+", "", line)):
-            prefix = " ".join(lines[:idx])
-            if idx == 0 or (len(re.findall(r"[A-Za-z]{3,}", prefix)) < 8 and not re.search(r"[.!?][\"')\]）】”’]*", prefix)):
-                return True
-    return False
+    lines = _nonempty_lines(text.lower())
+    return any(
+        _CAPTION_RE.match(re.sub(r"\s+", "", line))
+        and (idx == 0 or (len(re.findall(r"[A-Za-z]{3,}", prefix := " ".join(lines[:idx]))) < 8 and not _SENTENCE_END_RE.search(prefix)))
+        for idx, line in enumerate(lines)
+    )
 
 
 def is_standalone_equation_label(text: str) -> bool:
@@ -101,7 +104,7 @@ def is_standalone_equation_label(text: str) -> bool:
 
 def is_formula_like(text: str) -> bool:
     s = normalize_text(text)
-    if not s or re.fullmatch(r"https?://\S+", s, flags=re.I):
+    if not s or _URL_RE.fullmatch(s):
         return False
     compact = re.sub(r"\s+", "", s)
     if re.fullmatch(r"\(\d{1,2}\)|i[∈e]s", compact.lower()) or "argmin" in compact.lower():
@@ -120,7 +123,7 @@ def is_code_like_line(line: str) -> bool:
 
 
 def is_code_listing_block(text: str) -> bool:
-    lines = [ln.strip() for ln in normalize_text(text).split("\n") if ln.strip()]
+    lines = _nonempty_lines(text)
     if len(lines) < 2:
         return False
     code_hits = sum(is_code_like_line(ln) for ln in lines)
@@ -130,7 +133,7 @@ def is_code_listing_block(text: str) -> bool:
 
 
 def is_code_line_number_block(text: str) -> bool:
-    lines = [ln.strip() for ln in normalize_text(text).split("\n") if ln.strip()]
+    lines = _nonempty_lines(text)
     return 0 < len(lines) <= 20 and all(re.fullmatch(r"\d{1,3}", ln) for ln in lines)
 
 
@@ -141,9 +144,9 @@ def is_formula_or_code_block(text: str) -> bool:
     if is_code_listing_block(s) or is_formula_like(s):
         return True
     symbols, words = len(re.findall(r"[=^∀∃<>≤≥∧∨()[\],]", s)), len(re.findall(r"[A-Za-z]{2,}", s))
-    if (len(s) > 120 and words >= 12) or (words >= 2 and not re.search(r"[=^∀∃<>≤≥∧∨]", s)) or (words >= 4 and re.search(r"\bis\b", s, flags=re.I) and symbols <= 7):
-        return False
-    return symbols >= 3 and len(re.findall(r"[A-Za-z]", s)) <= max(30, len(s) * 0.8)
+    return (not ((len(s) > 120 and words >= 12) or (words >= 2 and not re.search(r"[=^∀∃<>≤≥∧∨]", s))
+                 or (words >= 4 and re.search(r"\bis\b", s, flags=re.I) and symbols <= 7))
+            and symbols >= 3 and len(re.findall(r"[A-Za-z]", s)) <= max(30, len(s) * 0.8))
 
 
 def is_numeric_metric_cell(text: str) -> bool:
@@ -161,7 +164,7 @@ def is_prose_row_text(text: str) -> bool:
     s = normalize_text(text)
     if not s or is_code_line_number_block(s):
         return False
-    lines = [ln.strip() for ln in s.split("\n") if ln.strip()]
+    lines = _nonempty_lines(s)
     if len(lines) <= 2 and all(is_code_like_line(ln) for ln in lines):
         return False
     return (cjk_char_count(s) >= 4 or (len(latin_words(s)) >= 5 and english_function_word_count(s) >= 1)
@@ -182,9 +185,10 @@ def _author_looks_like_ref(a: str) -> bool:
     if not (4 <= len(a) <= 220) or re.match(r"(?i)^(the|this|that|we|our|in|for|from|appendix|table|figure)\b", a):
         return False
     names = re.findall(r"\b[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’-]{1,}\b", a)
-    return len(names) >= 2 and (
-        "," in a or len(names) >= 3 or bool(re.search(r"(?i)\b(?:and|et\s+al)\b|\b[A-Z]\.", a))
-        or bool(re.fullmatch(r"[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’-]{1,}(?:\s+[A-Z]\.?)?\s+[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’-]{1,}", a))
+    if len(names) < 2 or all(w.isupper() and len(w) > 1 for w in names):
+        return False
+    return "," in a or len(names) >= 3 or bool(re.search(r"(?i)\b(?:and|et\s+al)\b|\b[A-Z]\.", a)) or bool(
+        re.fullmatch(r"[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’-]{1,}(?:\s+[A-Z]\.?)?\s+[A-Z][A-Za-zÀ-ÖØ-öø-ÿ'’-]{1,}", a)
     )
 
 
@@ -193,34 +197,31 @@ def looks_like_reference_item(text: str) -> bool:
     for line in norm.splitlines():
         if not (m := re.match(r"^\s*(\[\d{1,3}\]|\d{1,3}\.)\s*(.+)$", line)):
             continue
-        marker, body = m.group(1), m.group(2).strip()
-        br = marker.startswith("[")
+        br, body = m.group(1).startswith("["), m.group(2).strip()
         if (not br and not re.match(r"[^\W\d_]", body)) or (
             br and (fw := re.match(r"([A-Za-z][A-Za-z-]*)\b", body)) and fw.group(1)[0].islower()
             and fw.group(1).lower() not in {"da", "de", "del", "den", "der", "la", "le", "van", "von"}
         ):
             continue
-        if cm := re.match(r"([^\W\d_][^\s,;:()\[\]{}]*(?:[ \t]+[^\W\d_][^\s,;:()\[\]{}]*){0,6})\s*,", body):
-            if br or re.match(r"[^\W\d_][^\s,;:()\[\]{}]*,[ \t]*(?:[A-Z]\.?\s*){1,4}", body) or _author_looks_like_ref(cm.group(1)):
-                return True
-        if pm := re.match(r"([^\W\d_][^\s,;:()\[\]{}]*(?:[ \t]+[^\W\d_][^\s,;:()\[\]{}]*){0,5})\.[ \t]+\S", body):
-            ws = re.findall(r"[^\W\d_]+", pm.group(1))
-            if ws and (br or (len(ws) >= 2 and _author_looks_like_ref(pm.group(1)))) and not (len(ws) >= 2 and all(w.isupper() and len(w) > 1 for w in ws)):
-                return True
-    flat = re.sub(r"\s+", " ", re.sub(r"(?<=\w)-\n(?=\w)", "", norm)).strip()
+        if (cm := re.match(r"([^\W\d_][^\s,;:()\[\]{}]*(?:[ \t]+[^\W\d_][^\s,;:()\[\]{}]*){0,6})\s*([,.])[ \t]+\S", body)):
+            lead, sep = cm.group(1), cm.group(2)
+            ws = re.findall(r"[^\W\d_]+", lead)
+            if ws and not (len(ws) >= 2 and all(w.isupper() and len(w) > 1 for w in ws)):
+                if br or (sep == "," and re.match(r"[^\W\d_][^\s,;:()\[\]{}]*,[ \t]*(?:[A-Z]\.?\s*){1,4}", body)) or _author_looks_like_ref(lead):
+                    return True
+    flat = _flatten_ref_text(norm)
     marker = re.match(r"^(?:\[\d{1,3}\]|\d{1,3}\.)\s*(.+)$", flat)
-    if marker:
-        flat = marker.group(1)
-    if (ay := re.match(rf"^(.{{4,220}}?)\.\s*{_REF_YEAR_RE}\.\s*.+$", flat)) and _author_looks_like_ref(ay.group(1)):
+    body = marker.group(1) if marker else flat
+    if (ay := re.match(rf"^(.{{4,220}}?)\.\s*{_REF_YEAR_RE}\.\s*.+$", body)) and _author_looks_like_ref(ay.group(1)):
         return True
-    vm = _REF_VENUE_RE.search(flat)
-    has_venue = bool(vm and (any(sep in flat[:vm.start()] for sep in (". ", "; ", ", ", ": ")) or flat[:vm.start()].lower().startswith("in ")))
-    has_date, has_loc = bool(re.search(rf"\b{_REF_YEAR_RE}\b", flat)), bool(_REF_LOCATOR_RE.search(flat))
-    return bool(flat and (has_date or has_venue or has_loc)) if marker else (len(flat) <= 260 and not is_prose_row_text(flat) and has_venue and (has_date or has_loc))
+    vm = _REF_VENUE_RE.search(body)
+    has_venue = bool(vm and (any(sep in body[:vm.start()] for sep in (". ", "; ", ", ", ": ")) or body[:vm.start()].lower().startswith("in ")))
+    has_date, has_loc = bool(re.search(rf"\b{_REF_YEAR_RE}\b", body)), bool(_REF_LOCATOR_RE.search(body))
+    return bool(body and (has_date or has_venue or has_loc)) if marker else (len(body) <= 260 and not is_prose_row_text(body) and has_venue and (has_date or has_loc))
 
 
 def block_looks_like_reference_continuation(block) -> bool:
-    flat = re.sub(r"\s+", " ", re.sub(r"(?<=\w)-\n(?=\w)", "", normalize_text(block.get("text", "")))).strip()
+    flat = _flatten_ref_text(block.get("text", ""))
     if not flat or is_page_number(flat) or is_heading_text(flat) or is_visual_caption(flat) or flat.startswith(("•", "-", "–")):
         return False
     if len(flat) > 360 and not looks_like_reference_item(flat):
@@ -239,7 +240,8 @@ def reference_block_ids(blocks) -> set[str]:
         t = normalize_text(b.get("text", ""))
         if seeds and t and not is_page_number(t) and b["id"] not in ids and block_looks_like_reference_continuation(b):
             if any(abs(b["xMin"] - s["xMin"]) <= 36.0
-                   or ((w := min(b["xMax"] - b["xMin"], s["xMax"] - s["xMin"])) > 0 and bbox_overlap_width(block_bbox(b), block_bbox(s)) / w >= 0.35)
+                   or ((w := min(b["xMax"] - b["xMin"], s["xMax"] - s["xMin"])) > 0
+                       and max(0.0, min(b["xMax"], s["xMax"]) - max(b["xMin"], s["xMin"])) / w >= 0.35)
                    for s in seeds):
                 ids.add(b["id"])
     return ids
@@ -255,16 +257,13 @@ def apply_reference_continuation(blocks, classes: dict[str, str], in_reference_s
 
 def is_running_header_fragment(block) -> bool:
     t = normalize_text(block.get("text", ""))
-    return (block.get("page", 1) > 1 and block["yMin"] < 62.0 and (block["yMax"] - block["yMin"]) <= 28.0
-            and len(t) <= 140 and bool(is_page_number(t) or re.fullmatch(r"[A-Z][A-Za-z-]+(?:\s+[A-Z][A-Za-z-]+){0,3}", t)))
+    return block.get("page", 1) > 1 and block["yMin"] < 62.0 and (block["yMax"] - block["yMin"]) <= 28.0 and len(t) <= 140 and bool(is_page_number(t) or _HEADER_TITLE_RE.fullmatch(t))
 
 
 def _is_header_footer_block(block, text: str) -> bool:
     if re.sub(r"\s+", "", text.lower()) == "checkforupdates" or is_running_header_fragment(block):
         return True
     page = block.get("page", 1)
-    if page == 1 and block["yMin"] > 540 and len(text) < 50:
-        return True
     if page == 1 and block["yMin"] <= 72.0 and len(text) <= 180:
         low = text.lower()
         return bool(re.fullmatch(r"\(?20\d{2}\)?\s+\d{1,4}:\d{1,5}", text) or re.match(r"(?i)^(?:journal|proceedings)\s+of\b", text)
@@ -274,12 +273,11 @@ def _is_header_footer_block(block, text: str) -> bool:
 
 def mark_running_headers(pages, lines_by_page=None):
     """Attach source evidence before cleaning merged header/body blocks."""
-    is_hdr = lambda t: bool(is_page_number(t) or re.fullmatch(r"[A-Z][A-Za-z-]+(?:\s+[A-Z][A-Za-z-]+){0,3}", t))
     seen: dict[str, set[int]] = {}
     for pnum, blocks in pages:
         for b in blocks:
             lines = normalize_text(b.get("text", "")).splitlines()
-            if pnum > 1 and b["yMin"] < 62 and lines and is_hdr(lines[0]):
+            if pnum > 1 and b["yMin"] < 62 and lines and (is_page_number(lines[0]) or _HEADER_TITLE_RE.fullmatch(lines[0])):
                 seen.setdefault(lines[0], set()).add(pnum)
     result = []
     for pnum, blocks in pages:
@@ -300,7 +298,8 @@ def mark_running_headers(pages, lines_by_page=None):
 
 
 def same_heading_line(a, b) -> bool:
-    return bbox_overlap_height(block_bbox(a), block_bbox(b)) / max(1.0, min(a["yMax"] - a["yMin"], b["yMax"] - b["yMin"])) >= 0.45 and 0 <= b["xMin"] - a["xMax"] <= HEADING_NUMBER_TITLE_MAX_GAP_PT
+    ov = max(0.0, min(a["yMax"], b["yMax"]) - max(a["yMin"], b["yMin"]))
+    return ov / max(1.0, min(a["yMax"] - a["yMin"], b["yMax"] - b["yMin"])) >= 0.45 and 0 <= b["xMin"] - a["xMax"] <= HEADING_NUMBER_TITLE_MAX_GAP_PT
 
 
 def standalone_heading_number_text(text: str) -> str:
@@ -325,8 +324,9 @@ def standalone_heading_number_pairs(blocks, classes: dict[str, str] | None = Non
     for blk in ordered:
         if blk["id"] in used or should_preserve_as_image(blk) or not (num := standalone_heading_number_text(blk.get("text", ""))):
             continue
+        by = (blk["yMin"] + blk["yMax"]) / 2
         cands = [
-            (o["xMin"] - blk["xMax"], abs(bbox_center(block_bbox(blk))[1] - bbox_center(block_bbox(o))[1]), o.get("block_index", 0), o)
+            (o["xMin"] - blk["xMax"], abs(by - (o["yMin"] + o["yMax"]) / 2), o.get("block_index", 0), o)
             for o in ordered
             if o["id"] != blk["id"] and o["id"] not in used and not should_preserve_as_image(o)
             and not (classes and classes.get(o["id"]) in _NON_HEADING_PAIR_CLASSES) and same_heading_line(blk, o)
@@ -354,29 +354,15 @@ def is_title_block(block) -> bool:
     text = normalize_text(block.get("text", ""))
     if block.get("page") != 1 or not text or len(text) > 180 or block["yMin"] >= 150 or re.search(r"[@]|https?://|arxiv:", text, flags=re.I) or re.search(r"[.!?][\"')\]）】”’]*\s*$", text):
         return False
-    words, lines = latin_words(text), [ln.strip() for ln in text.splitlines() if ln.strip()]
+    words, lines = latin_words(text), _nonempty_lines(text)
     if (len(words) < 3 and not (block["yMin"] < 90 and len(words) >= 2)) or len(lines) > 3:
         return False
     return (block["yMax"] <= 185 and any(len(ln) >= 24 for ln in lines)) if "\n" in text else (block["yMin"] < 120 and len(text) <= 140)
 
 
-def should_preserve_first_page_metadata_as_image(block) -> bool:
-    text = normalize_text(block.get("text", ""))
-    if block.get("page") != 1 or not text:
-        return False
-    if block["xMax"] <= 70.0 and block["yMin"] < 600.0 and "arXiv:" in text:
-        return True
-    if not (80.0 <= block["yMin"] <= 380.0) or len(text) > 220:
-        return False
-    return bool(re.search(r"[A-Za-z]", text)) if "@" in text else (
-        140.0 <= block["yMin"] <= 340.0 and text.lower() not in {"abstract", "introduction", "references"}
-        and not re.search(r"\d|[:;!?]", text) and 1 <= len(re.findall(r"[A-Za-z][A-Za-z.'-]*", text)) <= 5 and english_function_word_count(text) == 0
-    )
-
-
 def is_non_prose_identifier_text(text: str) -> bool:
     s = normalize_text(text)
-    if not s or all(re.fullmatch(r"https?://\S+", t, flags=re.I) for t in s.split()) or s.startswith(("©", "Copyright ")) or "all rights reserved" in s.lower() or is_formula_or_code_block(s):
+    if not s or all(_URL_RE.fullmatch(t) for t in s.split()) or s.startswith(("©", "Copyright ")) or "all rights reserved" in s.lower() or is_formula_or_code_block(s):
         return True
     words = latin_words(s)
     if not words or english_function_word_count(s) > 0:

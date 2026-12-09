@@ -53,7 +53,6 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
                 result = pdf.write_vector_pdf(source, output, [(1, [])], {}, 72, {"plans_dir": root / "plans"})
                 plan = result.plans[0]
                 self.assertEqual([i.source_ids for i in plan.items], [["p001i0000"], ["p001i0001"]])
-                self.assertTrue(all(i.source_image_xref == (xref if mode == "RGB" else 0) for i in plan.items))
                 self.assertEqual(json.loads((root / "plans/page-001.render-plan.json").read_text())["validation_results"]["coverage_errors"], [])
                 with fitz.open(output) as doc:
                     self.assertEqual(doc[0].get_pixmap().samples, expected)
@@ -103,17 +102,18 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
                 draw.assert_not_called()
             self.assertEqual(output.read_bytes(), b"previous output")
 
-    def test_grouped_row_and_clipped_out_of_bounds_native_images(self):
+    def test_row_and_clipped_out_of_bounds_native_images(self):
         fitz = render_pdf.load_fitz()
         with fitz.open() as doc:
             page = doc.new_page(width=300, height=240)
             for x in (20, 120, 220):
                 page.insert_image((x, 50, x + 20, 70), stream=_png_bytes("RGB", "red"))
             items = render_pdf.source_image_items(page, 4)
-            self.assertEqual((len(items), items[0].source_ids, items[0].source_image_xref), (1, ["p004i0000", "p004i0001", "p004i0002"], 0))
+            self.assertEqual([i.source_ids for i in items], [["p004i0000"], ["p004i0001"], ["p004i0002"]])
             with fitz.open() as out:
                 out_page = out.new_page(width=300, height=240)
-                render_pdf.render_plan_item(out_page, page, fitz, items[0], 72)
+                for item in items:
+                    render_pdf.render_plan_item(out_page, page, fitz, item, 72)
                 self.assertEqual(out_page.get_pixmap().samples, page.get_pixmap().samples)
 
         for bbox in ((-20, 50, 80, 150), (140, 50, 220, 130), (220, 10, 270, 60)):
@@ -125,7 +125,6 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
                     expected = doc[0].get_pixmap().samples
                 result = pdf.write_vector_pdf(source, output, [(1, [])], {}, 72)
                 for item in result.plans[0].items:
-                    self.assertEqual(item.source_image_xref, 0)
                     self.assertGreaterEqual(min(item.bbox), 0)
                     self.assertLessEqual(max(item.bbox), 200)
                 with fitz.open(output) as doc:
@@ -134,9 +133,9 @@ class RenderPdfExtractionModuleTests(unittest.TestCase):
     def test_native_image_deduplication_and_overflow_rejection(self):
         for visual_box in ((10, 10, 100, 110), (10, 10, 55, 110)):
             plan = render_plan.PageRenderPlan(1, items=[render_plan.RenderItem("original_image_clip", ["figure"], visual_box)])
-            source = render_plan.RenderItem("original_image_clip", ["p001i0000"], (20, 20, 80, 100))
+            source = render_plan.RenderItem("original_image_clip", ["p001i0000"], (20, 20, 80, 100), fallback_reason="native_source_image")
             pdf.add_source_images_to_plan(plan, [source])
-            self.assertEqual((render_plan.validate_source_image_coverage(plan, [source]), len(plan.items)), ([], 1 if visual_box[2] == 100 else 2))
+            self.assertEqual((render_plan.validate_plan_coverage(1, [], plan, [source]), len(plan.items)), ([], 1 if visual_box[2] == 100 else 2))
 
         fitz = render_pdf.load_fitz()
         with fitz.open() as src_doc, fitz.open() as out_doc:

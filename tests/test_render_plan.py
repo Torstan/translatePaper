@@ -2,10 +2,8 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import classify
-import layout
 import pipeline as pdf
 import render_pdf
 import render_plan
@@ -75,6 +73,10 @@ class ClassificationAndReferenceTests(unittest.TestCase):
         cases = [
             ("bib_entry", "Wilson L Taylor. 1953. Cloze procedure: A new tool for measuring readability. Journalism Bulletin, 30(4):415-433.", True),
             ("bib_continuation", "machine translation. CoRR, abs/1406.1078, 2014.", True),
+            ("multiline_bib", "continued from previous page.\n[2] Smith, J. Great Paper.", True),
+            ("lowercase_footnote", "[1] however, we observe that the latency increases.", False),
+            ("all_caps_heading", "1. RELATED WORK. In this paper we study synchronization.", False),
+            ("venue_without_sep", "1. Our workshop experiments show significant speedups.", False),
             ("numbered_prompt", "1. Let's be real, your boyfriend's only in a wheelchair.\n2. I didn't realize that.", False),
             ("inline_citation", "We define semantic uncertainty 23-25 and compare baselines [12], [13].", False),
             ("prose_mentions_acl", "This sentence mentions ACL 2018 results in this section.", False),
@@ -145,27 +147,12 @@ class ClassificationAndReferenceTests(unittest.TestCase):
         self.assertEqual(blank_plan.items, [])
 
 
-class TranslationAndCrossPageTests(unittest.TestCase):
+class TranslationCleanupTests(unittest.TestCase):
     def test_reflow_joins_soft_breaks_and_preserves_theorem_starts(self):
         raw = "引理1给出上界。现在表明当\nP 完成扫描时，节点位于末端。\n引理 2。以下断言是不变的："
         cleaned = pdf.reflow_translation_soft_breaks(raw)
         self.assertIn("表明当 P 完成", cleaned)
         self.assertIn("\n引理 2。以下断言是不变的：", cleaned)
-
-    def test_cross_page_split_sentence_repair_and_running_header_prefix_removal(self):
-        p1 = [block("p001b0001", 1, "In other words, the history appears sequential to each process, and", x0=130, y0=590, x1=486, y1=602)]
-        repairs = {"p001b0001->p002b0001": {"translation": "换言之，该历史看起来是顺序的，并且尊重实时顺序。", "next_prefix_translation": "的操作。"}}
-        p2 = [block("p002b0001", 2, "Wait-FreeSynchronization\nof operations. Equivalently, each operation appears instantaneously.", x0=130, y0=46, x1=486, y1=90)]
-        selected = classify.mark_running_headers([(1, p1), (2, p2)], {2: [
-            {"bbox": (330, 48, 430, 56), "text": "Wait-FreeSynchronization"},
-            {"bbox": (130, 74, 486, 82), "text": "of operations. Equivalently, each operation appears instantaneously."},
-        ]})
-        repaired = pdf.postprocess_cross_page_sentence_splits(
-            selected, {"p001b0001": "换言之，该历史看起来是顺序的，并且", "p002b0001": "无等待同步\n的操作。等价地，每个操作都表现为瞬时生效。"},
-            boundary_repairs=repairs,
-        )
-        self.assertEqual(repaired["p001b0001"], "换言之，该历史看起来是顺序的，并且尊重实时顺序。")
-        self.assertEqual(repaired["p002b0001"], "无等待同步\n等价地，每个操作都表现为瞬时生效。")
 
 
 class CoverageExtractionAndSerializationTests(unittest.TestCase):
@@ -176,24 +163,30 @@ class CoverageExtractionAndSerializationTests(unittest.TestCase):
         unk_plan = render_plan.PageRenderPlan(2, coverage=[render_plan.CoverageSource("p002b0001", "unknown", skipped=True)])
         self.assertTrue(any("illegal skip class unknown" in e for e in render_plan.validate_plan_coverage(2, [block("p002b0001", 2, "Meaningful content.")], unk_plan)))
 
-    def test_ensure_assets_falls_back_to_pymupdf_when_pdftotext_fails(self):
+    def test_extract_pdf_source_reads_blocks_and_lines_via_pymupdf(self):
         fitz = render_pdf.load_fitz()
         with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp = Path(tmp_dir)
-            source_pdf = tmp / "source.pdf"
+            source_pdf = Path(tmp_dir) / "source.pdf"
             with fitz.open() as doc:
-                doc.new_page(width=200, height=120).insert_text((20, 40), "Fallback text")
+                p = doc.new_page(width=300, height=160)
+                p.insert_text((20, 40), "Direct PyMuPDF text")
+                tw = fitz.TextWriter(p.rect)
+                tw.append((20, 80), "F", font=fitz.Font("hebo"), fontsize=11)
+                tw.append(tw.last_point, "igure 1: See (", font=fitz.Font("helv"), fontsize=11)
+                tw.append(tw.last_point, "a", font=fitz.Font("hebo"), fontsize=11)
+                tw.append(tw.last_point, ") here.", font=fitz.Font("helv"), fontsize=11)
+                tw.write_text(p)
                 doc.save(source_pdf)
-            original_tmp = pdf.TMP_ROOT
-            pdf.set_work_dir(tmp / "work")
-            try:
-                job_paths = pdf.build_job_paths(source_pdf, "fallback")
-                with patch.object(pdf, "run", side_effect=RuntimeError("pdftotext crashed")):
-                    bbox_path = pdf.ensure_assets(source_pdf, 72, job_paths)
-                pages = pdf.parse_bbox(bbox_path)
-            finally:
-                pdf.set_work_dir(original_tmp)
-        self.assertTrue(any("Fallback text" in b["text"] for b in pages[0]))
+            pages, lines_map = pdf.extract_pdf_source(source_pdf)
+        joined = "\n".join(b["text"] for b in pages[0])
+        self.assertIn("Direct PyMuPDF text", joined)
+        self.assertIn("Figure 1: See (a) here.", joined)
+        self.assertTrue(any("Figure 1: See (a) here." in ln["text"] for ln in lines_map[1]))
+        header_blocks = [
+            block("p001b0001", 1, "Journal of Machine Learning Research (2024)", x0=40, y0=30, x1=320, y1=45),
+            block("p002b0001", 2, "ICML 2024", x0=40, y0=720, x1=120, y1=735),
+        ]
+        self.assertEqual(classify.classify_blocks(header_blocks, []), {"p001b0001": "header_footer", "p002b0001": "header_footer"})
 
     def test_write_vector_pdf_writes_deterministic_plan_artifact_and_preserves_error_on_write_failure(self):
         fitz = render_pdf.load_fitz()
